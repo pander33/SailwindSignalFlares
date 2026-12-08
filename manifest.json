@@ -1,0 +1,9 @@
+{
+    "name": "SignalFlares",
+    "version_number": "1.0.0",
+    "website_url": "https://github.com/pander33/SailwindSignalFlares",
+    "description": "Fire parachute signal flares across the ocean with 4 maritime colors, dynamic deck/wave lighting, smoke trails, and full SailwindCoop multi-bubble multiplayer sync.",
+    "dependencies": [
+        "BepInEx-BepInExPack-5.4.2100"
+    ]
+}

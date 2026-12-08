@@ -1,0 +1,8 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+  </Configurations>
+  <Project Path="SailwindSignalFlares.csproj" />
+  <Project Path="Tools/FlareSmoke/FlareSmoke.csproj" />
+</Solution>
