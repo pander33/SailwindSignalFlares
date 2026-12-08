@@ -32,14 +32,14 @@ namespace SailwindSignalFlares.Core
 
         public static FlareKinematicsSample Evaluate(in FlareLaunchData launch, float ageSeconds)
         {
-            if (ageSeconds < 0f || ageSeconds >= TotalDurationSeconds)
+            if (float.IsNaN(ageSeconds) || float.IsInfinity(ageSeconds) || ageSeconds < 0f || ageSeconds >= TotalDurationSeconds)
             {
                 return new FlareKinematicsSample
                 {
-                    RealPosition = ageSeconds < 0f
+                    RealPosition = (float.IsNaN(ageSeconds) || ageSeconds < 0f)
                         ? launch.OriginReal
                         : EvaluatePositionUnchecked(launch, TotalDurationSeconds),
-                    ParachuteDeployed = ageSeconds >= AscentDurationSeconds,
+                    ParachuteDeployed = !float.IsNaN(ageSeconds) && ageSeconds >= AscentDurationSeconds,
                     ExpiredOrQuenched = true,
                     Luminosity = 0f,
                     SmokeRateMultiplier = 0f,

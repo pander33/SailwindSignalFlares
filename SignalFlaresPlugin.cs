@@ -30,12 +30,17 @@ namespace SailwindSignalFlares
 
         private CoopModBridge _coop;
         private FlareVisualController _visuals;
+        private SignalFlaresRunner _runner;
         private readonly FlareDeduplicator _dedup = new FlareDeduplicator();
+        private readonly FlarePendingQueue _pendingLaunches = new FlarePendingQueue();
+        private readonly System.Random _uidRng = new System.Random(Guid.NewGuid().GetHashCode());
+        private FlareSessionState _sessionState;
 
-        private FlareColor _selectedColor;
-        private Guid _localPlayerId;
         private float _nextFireAllowedAt;
         private uint _localSeq;
+        private bool _destroyed;
+        private bool _wasInSession;
+        private bool _writingDefaultColorConfig;
 
         private string _toastText = "";
         private FlareColor _toastColor;
@@ -43,6 +48,10 @@ namespace SailwindSignalFlares
         private Texture2D _toastBgTex;
         private GUIStyle _toastBoxStyle;
         private GUIStyle _toastLabelStyle;
+
+        private Action<byte, uint, Guid, bool, bool> _onSessionStartedHandler;
+        private Action<string> _onSessionEndedHandler;
+        private Action<byte, ushort, ushort, Guid, uint, Guid, string, uint, bool, bool, bool, byte[]> _onStateChangedHandler;
 
         private void Awake()
         {
@@ -53,13 +62,19 @@ namespace SailwindSignalFlares
             _cfgLightIntensityMultiplier = Config.Bind("Visuals", "LightIntensityMultiplier", 1.0f, new ConfigDescription("Scale factor for the point light cast onto decks and waves.", new AcceptableValueRange<float>(0.1f, 3.0f)));
             _cfgFlareVolume = Config.Bind("Audio", "FlareVolume", 0.85f, new ConfigDescription("Volume for procedural flare launch, pop, and burn audio.", new AcceptableValueRange<float>(0f, 1.0f)));
 
-            _selectedColor = FlarePalette.Sanitize(_cfgDefaultColor.Value);
+            _sessionState = new FlareSessionState(_cfgDefaultColor.Value);
+            _cfgDefaultColor.SettingChanged += OnDefaultColorConfigChanged;
             _visuals = new FlareVisualController(Logger);
             FlareAudio.EnsureBuilt(Logger);
 
-            // 1. Register as ClientOptional via the zero-reference CoopModBridge:
-            //    - Vanilla / Solo sessions work seamlessly without SailwindCoop installed.
-            //    - In multiplayer, compatible peers (all bubbles or LAN) receive live flare broadcasts.
+            // Host lifecycle runner on a dedicated DontDestroyOnLoad object so BepInEx HideManagerGameObject never disables Update/OnGUI
+            var runnerGo = new GameObject("SailwindSignalFlares_Runner");
+            DontDestroyOnLoad(runnerGo);
+            runnerGo.hideFlags = HideFlags.HideAndDontSave;
+            _runner = runnerGo.AddComponent<SignalFlaresRunner>();
+            _runner.Owner = this;
+
+            // Register as ClientOptional via the zero-reference CoopModBridge
             _coop = new CoopModBridge(
                 modGuid: ModGuid,
                 displayName: ModName,
@@ -67,9 +82,13 @@ namespace SailwindSignalFlares
                 schemaVersion: FlareProtocol.SchemaVersion,
                 requirementPolicy: CoopModBridge.PolicyClientOptional);
 
-            _coop.SessionStarted += OnSessionStarted;
-            _coop.SessionEnded += OnSessionEnded;
-            _coop.StateChanged += OnStateChanged;
+            _onSessionStartedHandler = OnSessionStarted;
+            _onSessionEndedHandler = OnSessionEnded;
+            _onStateChangedHandler = OnStateChanged;
+
+            _coop.SessionStarted += _onSessionStartedHandler;
+            _coop.SessionEnded += _onSessionEndedHandler;
+            _coop.StateChanged += _onStateChangedHandler;
             _coop.RegisterPacketHandler(FlareProtocol.MsgFlareLaunched, reliable: true, OnFlarePacketReceived);
 
             Logger.LogInfo("[SignalFlares] Initialized v" + ModVersion +
@@ -79,33 +98,44 @@ namespace SailwindSignalFlares
 
         private void OnSessionStarted(byte topology, uint localNetId, Guid localPlayerId, bool isBubbleLeader, bool isWorldAuthority)
         {
+            if (_destroyed) return;
             _coop.RunGuarded(() =>
             {
-                _localPlayerId = localPlayerId;
                 _dedup.Clear();
+                _pendingLaunches.Clear();
 
-                if (_localPlayerId == Guid.Empty)
-                    return;
-
-                // Restore personal flare color stored privately on the server (VisibilityOwnerOnly)
-                if (_coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, out byte[] rawColor, out _, playerId: _localPlayerId) &&
-                    FlareProtocol.TryDecodePreferredColor(rawColor, out FlareColor savedColor))
+                bool hasServerColor = false;
+                FlareColor serverColor = FlareColor.DistressRed;
+                if (localPlayerId != Guid.Empty &&
+                    _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, out byte[] rawColor, out _, playerId: localPlayerId))
                 {
-                    _selectedColor = savedColor;
-                    _cfgDefaultColor.Value = savedColor;
+                    hasServerColor = FlareProtocol.TryDecodePreferredColor(rawColor, out serverColor);
                 }
-                else
+
+                // Never overwrite missing state on SessionStarted: high-RTT P2P guests may receive their baseline slightly later
+                _sessionState.BeginSession(localPlayerId, hasServerColor, serverColor);
+
+                // Inspect self KeyLastActiveFlare already cached at join so stale disconnects are purged and live flares track TTL
+                if (localPlayerId != Guid.Empty &&
+                    _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare, out byte[] rawSelfFlare, out _, playerId: localPlayerId) &&
+                    FlareProtocol.TryDecodeLaunch(rawSelfFlare, out FlareLaunchData selfLaunch))
                 {
-                    PersistPreferredColor(_selectedColor);
+                    FlareLaunchData safeSelf = FlareProtocol.SanitizeLaunch(selfLaunch);
+                    double ageSeconds = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - safeSelf.FiredAtUtcMs) * 0.001;
+                    _sessionState.OnLocalBaselineActiveFlare(ageSeconds, Time.unscaledTime);
+                    _pendingLaunches.Enqueue(safeSelf, isBaseline: true, nowRealtimeSec: Time.unscaledTime, dedup: _dedup);
                 }
             });
         }
 
         private void OnSessionEnded(string reason)
         {
-            _localPlayerId = Guid.Empty;
+            if (_destroyed) return;
+            _sessionState.EndSession();
             _dedup.Clear();
-            _visuals.ClearAll();
+            _pendingLaunches.Clear();
+            if (_visuals != null)
+                _visuals.ClearAll();
         }
 
         private void OnStateChanged(
@@ -122,83 +152,127 @@ namespace SailwindSignalFlares
             bool isBaseline,
             byte[] value)
         {
+            if (_destroyed || deleted || scope != CoopModBridge.ScopePlayer)
+                return;
+            if (keyId != FlareProtocol.KeyPreferredColor && keyId != FlareProtocol.KeyLastActiveFlare)
+                return;
+
             _coop.RunGuarded(() =>
             {
-                if (deleted) return;
-
-                if (scope == CoopModBridge.ScopePlayer &&
-                    keyId == FlareProtocol.KeyPreferredColor &&
-                    playerId == _localPlayerId &&
-                    _localPlayerId != Guid.Empty &&
-                    FlareProtocol.TryDecodePreferredColor(value, out FlareColor savedColor))
+                if (keyId == FlareProtocol.KeyPreferredColor)
                 {
-                    _selectedColor = savedColor;
-                    _cfgDefaultColor.Value = savedColor;
+                    if (FlareProtocol.TryDecodePreferredColor(value, out FlareColor savedColor))
+                        _sessionState.OnRemotePreferredColor(playerId, savedColor, isBaseline, fromServerPlugin);
                     return;
                 }
 
-                // Spawn active mid-air flares on WorldJoin / Reconnect baselines
-                if (scope == CoopModBridge.ScopePlayer &&
-                    keyId == FlareProtocol.KeyLastActiveFlare &&
-                    isBaseline &&
-                    GameState.playing &&
-                    !GameState.currentlyLoading &&
-                    FlareProtocol.TryDecodeLaunch(value, out FlareLaunchData launch))
+                if (keyId == FlareProtocol.KeyLastActiveFlare && isBaseline)
                 {
-                    double ageSeconds = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - launch.FiredAtUtcMs) * 0.001;
-                    if (ageSeconds < -2.0 || ageSeconds >= FlareBallistics.TotalDurationSeconds - 0.5f)
+                    if (!FlareProtocol.TryDecodeLaunch(value, out FlareLaunchData launch))
                         return;
 
-                    float clampedAge = ageSeconds < 0.0 ? 0f : (float)ageSeconds;
-                    if (_dedup.TryMarkSeen(launch.FlareUid))
+                    FlareLaunchData safeLaunch = FlareProtocol.SanitizeLaunch(launch);
+                    if (_sessionState.LocalPlayerId != Guid.Empty && playerId == _sessionState.LocalPlayerId)
                     {
-                        _visuals.SpawnFlare(
-                            launch,
-                            clampedAge,
-                            playLaunchSound: false,
-                            audioVolume: _cfgFlareVolume.Value,
-                            lightIntensityMultiplier: _cfgLightIntensityMultiplier.Value);
+                        double ageSeconds = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - safeLaunch.FiredAtUtcMs) * 0.001;
+                        _sessionState.OnLocalBaselineActiveFlare(ageSeconds, Time.unscaledTime);
                     }
+                    _pendingLaunches.Enqueue(safeLaunch, isBaseline: true, nowRealtimeSec: Time.unscaledTime, dedup: _dedup);
                 }
             });
         }
 
         private void OnFlarePacketReceived(uint senderNetId, ushort msgId, bool reliable, byte[] payload)
         {
+            if (_destroyed || payload == null || payload.Length != FlareProtocol.LaunchPayloadBytes)
+                return;
+
             _coop.RunGuarded(() =>
             {
-                if (!GameState.playing || GameState.currentlyLoading)
+                if (!FlareProtocol.TryDecodeLaunch(payload, out FlareLaunchData launch))
                     return;
 
-                if (FlareProtocol.TryDecodeLaunch(payload, out FlareLaunchData launch) &&
-                    _dedup.TryMarkSeen(launch.FlareUid))
-                {
-                    _visuals.SpawnFlare(
-                        launch,
+                FlareLaunchData safeLaunch = FlareProtocol.SanitizeLaunch(launch);
+                if (_dedup.Contains(safeLaunch.FlareUid))
+                    return;
+
+                Transform body = FlareCoords.ResolveLocalPlayerBody(_coop);
+                bool worldSettled = GameState.playing &&
+                                    !GameState.currentlyLoading &&
+                                    !GameState.justStarted &&
+                                    FlareCoords.IsOriginReady &&
+                                    !FlareCoords.IsOriginShifting &&
+                                    body != null;
+
+                if (worldSettled && _visuals != null && _visuals.SpawnFlare(
+                        safeLaunch,
                         initialAgeSeconds: 0f,
                         playLaunchSound: true,
                         audioVolume: _cfgFlareVolume.Value,
-                        lightIntensityMultiplier: _cfgLightIntensityMultiplier.Value);
+                        lightIntensityMultiplier: _cfgLightIntensityMultiplier.Value))
+                {
+                    _dedup.TryMarkSeen(safeLaunch.FlareUid);
+                }
+                else
+                {
+                    _pendingLaunches.Enqueue(safeLaunch, isBaseline: false, nowRealtimeSec: Time.unscaledTime, dedup: _dedup);
                 }
             });
         }
 
-        private void Update()
+        internal void OnRunnerUpdate()
         {
+            if (_destroyed || _visuals == null) return;
+
+            bool inSession = CoopModBridge.IsInSession;
+            if (_wasInSession && !inSession)
+            {
+                // Recover cleanly if a session aborted after IsInSession became true but before SessionStarted/SessionEnded
+                _sessionState.EndSession();
+                _dedup.Clear();
+                _pendingLaunches.Clear();
+            }
+            _wasInSession = inSession;
+
+            FlushPendingMaintenance(forceFlushColor: false, inSession: inSession);
+
             if (!GameState.playing)
             {
                 if (_visuals.ActiveCount > 0)
                     _visuals.ClearAll();
+
+                // Prune expired pending flares while waiting on loading/title screens
+                _pendingLaunches.DrainReady(
+                    worldReady: false,
+                    nowUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    nowRealtimeSec: Time.unscaledTime,
+                    observerRealPos: default(FlareVec3),
+                    horizonMeters: FlareVisualController.ObserverHorizonCullMeters,
+                    dedup: _dedup,
+                    spawnAction: null);
                 return;
             }
 
             if (GameState.currentlyLoading)
+            {
+                _visuals.PauseActiveAudio();
+                _pendingLaunches.DrainReady(
+                    worldReady: false,
+                    nowUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    nowRealtimeSec: Time.unscaledTime,
+                    observerRealPos: default(FlareVec3),
+                    horizonMeters: FlareVisualController.ObserverHorizonCullMeters,
+                    dedup: _dedup,
+                    spawnAction: null);
                 return;
+            }
 
             _visuals.Tick(
                 Time.deltaTime,
                 _cfgFlareVolume.Value,
                 _cfgLightIntensityMultiplier.Value);
+
+            DrainPendingFlares();
 
             if (!IsGameplayInputAllowed())
                 return;
@@ -209,51 +283,158 @@ namespace SailwindSignalFlares
 
             if (cyclePressed || (fireKeyPressed && shiftHeld))
             {
-                CycleSelectedColor();
+                CycleSelectedColor(inSession);
                 return;
             }
 
             if (fireKeyPressed && !shiftHeld)
-            {
                 TryFireLocalFlare();
+        }
+
+        internal void OnRunnerLateUpdate()
+        {
+            if (_destroyed || _visuals == null || !GameState.playing || GameState.currentlyLoading)
+                return;
+
+            _visuals.LateTick();
+        }
+
+        private void DrainPendingFlares()
+        {
+            if (_pendingLaunches.Count == 0 || _visuals == null)
+                return;
+
+            Transform playerBody = FlareCoords.ResolveLocalPlayerBody(_coop);
+            bool worldSettled = GameState.playing &&
+                                !GameState.currentlyLoading &&
+                                !GameState.justStarted &&
+                                FlareCoords.IsOriginReady &&
+                                !FlareCoords.IsOriginShifting &&
+                                playerBody != null;
+
+            FlareVec3 observerReal = default(FlareVec3);
+            if (worldSettled)
+            {
+                Camera cam = FlareCoords.ResolveActiveCamera();
+                Vector3 observerLocal = cam != null ? cam.transform.position : playerBody.position;
+                observerReal = FlareCoords.FromUnity(FlareCoords.ToReal(observerLocal));
+            }
+
+            _pendingLaunches.DrainReady(
+                worldReady: worldSettled,
+                nowUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                nowRealtimeSec: Time.unscaledTime,
+                observerRealPos: observerReal,
+                horizonMeters: FlareVisualController.ObserverHorizonCullMeters,
+                dedup: _dedup,
+                spawnAction: SpawnFromPending);
+        }
+
+        private bool SpawnFromPending(FlareLaunchData launch, float ageSeconds, bool playLaunchSound)
+        {
+            if (_visuals == null) return false;
+            return _visuals.SpawnFlare(
+                launch,
+                ageSeconds,
+                playLaunchSound: playLaunchSound,
+                audioVolume: _cfgFlareVolume.Value,
+                lightIntensityMultiplier: _cfgLightIntensityMultiplier.Value);
+        }
+
+        private void FlushPendingMaintenance(bool forceFlushColor, bool inSession)
+        {
+            _sessionState.PollMaintenance(
+                Time.unscaledTime,
+                inSession: inSession,
+                forceFlushColor: forceFlushColor,
+                out bool flushNetworkColor,
+                out bool flushConfigSave,
+                out bool clearPublishedActiveFlare,
+                out byte[] publishDeferredActiveFlare);
+
+            if (flushNetworkColor && _sessionState.LocalPlayerId != Guid.Empty)
+            {
+                _coop.SetState(
+                    scope: CoopModBridge.ScopePlayer,
+                    keyId: FlareProtocol.KeyPreferredColor,
+                    value: FlareProtocol.EncodePreferredColor(_sessionState.SelectedColor),
+                    playerId: _sessionState.LocalPlayerId,
+                    visibility: CoopModBridge.VisibilityOwnerOnly);
+            }
+
+            if (flushConfigSave)
+            {
+                _writingDefaultColorConfig = true;
+                try
+                {
+                    _cfgDefaultColor.Value = _sessionState.SelectedColor;
+                    if (!Config.SaveOnConfigSet)
+                        Config.Save();
+                }
+                finally
+                {
+                    _writingDefaultColorConfig = false;
+                }
+            }
+
+            if (publishDeferredActiveFlare != null && _sessionState.LocalPlayerId != Guid.Empty)
+            {
+                _coop.SetState(
+                    scope: CoopModBridge.ScopePlayer,
+                    keyId: FlareProtocol.KeyLastActiveFlare,
+                    value: publishDeferredActiveFlare,
+                    playerId: _sessionState.LocalPlayerId,
+                    visibility: CoopModBridge.VisibilityPublic);
+            }
+
+            if (clearPublishedActiveFlare && _sessionState.LocalPlayerId != Guid.Empty)
+            {
+                _coop.SetState(
+                    scope: CoopModBridge.ScopePlayer,
+                    keyId: FlareProtocol.KeyLastActiveFlare,
+                    value: null,
+                    playerId: _sessionState.LocalPlayerId,
+                    visibility: CoopModBridge.VisibilityPublic);
             }
         }
 
-        private static bool IsGameplayInputAllowed()
+        private void OnDefaultColorConfigChanged(object sender, EventArgs e)
+        {
+            if (_destroyed || _writingDefaultColorConfig || _sessionState == null)
+                return;
+
+            _sessionState.OnExternalConfigColorChanged(_cfgDefaultColor.Value, Time.unscaledTime, CoopModBridge.IsInSession);
+        }
+
+        private bool IsGameplayInputAllowed()
         {
             return Application.isFocused &&
                    GameState.playing &&
                    !GameState.currentlyLoading &&
                    !GameState.inCursorMenu &&
                    GameState.inBed == null &&
-                   Time.timeScale > 0f;
+                   !GameState.sleeping &&
+                   !GameState.eyesFullyClosed &&
+                   !GameState.recovering &&
+                   !GameState.justStarted &&
+                   GameState.currentShipyard == null &&
+                   !GameState.shipyardUpdatingOrder &&
+                   Time.timeScale > 0f &&
+                   GUIUtility.keyboardControl == 0 &&
+                   !FlareCoords.IsExternalFreeCamActive() &&
+                   FlareCoords.IsOriginReady &&
+                   !FlareCoords.IsOriginShifting;
         }
 
-        private void CycleSelectedColor()
+        private void CycleSelectedColor(bool inSession)
         {
-            _selectedColor = FlarePalette.CycleNext(_selectedColor);
-            _cfgDefaultColor.Value = _selectedColor;
-
-            if (CoopModBridge.IsInSession && _localPlayerId != Guid.Empty)
-                PersistPreferredColor(_selectedColor);
-
-            ShowToast("Flare: " + FlarePalette.DisplayName(_selectedColor), _selectedColor, 2.4f);
-        }
-
-        private void PersistPreferredColor(FlareColor color)
-        {
-            if (_localPlayerId == Guid.Empty) return;
-            _coop.SetState(
-                scope: CoopModBridge.ScopePlayer,
-                keyId: FlareProtocol.KeyPreferredColor,
-                value: FlareProtocol.EncodePreferredColor(color),
-                playerId: _localPlayerId,
-                visibility: CoopModBridge.VisibilityOwnerOnly);
+            FlareColor next = _sessionState.CycleColor(Time.unscaledTime, inSession);
+            ShowToast("Flare: " + FlarePalette.DisplayName(next), next, 2.4f);
         }
 
         private void TryFireLocalFlare()
         {
-            if (Time.unscaledTime < _nextFireAllowedAt)
+            if (Time.unscaledTime < _nextFireAllowedAt || !FlareCoords.IsOriginReady || FlareCoords.IsOriginShifting)
                 return;
 
             _coop.RunGuarded(() =>
@@ -262,28 +443,31 @@ namespace SailwindSignalFlares
                 if (playerBody == null)
                     return;
 
+                bool inSession = CoopModBridge.IsInSession;
+                if (_sessionState.PreferredColorNetworkDirty)
+                    FlushPendingMaintenance(forceFlushColor: true, inSession: inSession);
+
                 _nextFireAllowedAt = Time.unscaledTime + Mathf.Clamp(_cfgCooldownSeconds.Value, 0.5f, 30f);
 
                 FlareCoords.ComputeLaunchOriginAndDirection(playerBody, out Vector3 worldOrigin, out Vector3 worldDir);
 
-                // Always transmit open-world positions in Real Space so Sailwind's floating origin shifts match across clients
                 Vector3 realOrigin = FlareCoords.ToReal(worldOrigin);
                 bool fromBoat = _coop.TryGetBoatIndex(playerBody, out ushort boatIdx);
                 FlareCoords.SampleCurrentWind(out float windX, out float windZ);
 
                 uint flareUid = GenerateNonZeroFlareUid();
-                var launch = new FlareLaunchData
+                FlareLaunchData launch = FlareProtocol.SanitizeLaunch(new FlareLaunchData
                 {
                     FlareUid = flareUid,
-                    Color = _selectedColor,
+                    Color = _sessionState.SelectedColor,
                     FromBoat = fromBoat,
-                    BoatIndex = fromBoat ? boatIdx : ushort.MaxValue,
+                    BoatIndex = fromBoat ? boatIdx : FlareProtocol.NoBoatIndex,
                     FiredAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     OriginReal = FlareCoords.FromUnity(realOrigin),
                     Direction = FlareCoords.FromUnity(worldDir),
                     WindX = windX,
                     WindZ = windZ,
-                };
+                });
 
                 _dedup.TryMarkSeen(flareUid);
                 _visuals.SpawnFlare(
@@ -293,39 +477,42 @@ namespace SailwindSignalFlares
                     audioVolume: _cfgFlareVolume.Value,
                     lightIntensityMultiplier: _cfgLightIntensityMultiplier.Value);
 
-                if (CoopModBridge.IsInSession)
+                if (inSession)
                 {
                     byte[] payload = FlareProtocol.EncodeLaunch(launch);
 
-                    // RouteToAllSessionPeers reaches crews across different spatial bubbles (2-5+ km away)
+                    // RouteToAllSessionPeers reaches crews across different spatial bubbles (2-8 km away)
                     _coop.SendPacket(
                         routingTarget: CoopModBridge.RouteToAllSessionPeers,
                         messageId: FlareProtocol.MsgFlareLaunched,
                         rawPayload: payload,
                         reliable: true);
 
-                    // Keep the latest shot visible in public player state for late joiners
-                    if (_localPlayerId != Guid.Empty)
+                    if (_sessionState.LocalPlayerId != Guid.Empty)
                     {
                         _coop.SetState(
                             scope: CoopModBridge.ScopePlayer,
                             keyId: FlareProtocol.KeyLastActiveFlare,
                             value: payload,
-                            playerId: _localPlayerId,
+                            playerId: _sessionState.LocalPlayerId,
                             visibility: CoopModBridge.VisibilityPublic);
+                        _sessionState.RecordPublishedActiveFlare(Time.unscaledTime);
+                    }
+                    else
+                    {
+                        _sessionState.DeferActiveFlarePublish(payload, Time.unscaledTime);
                     }
                 }
 
-                ShowToast("Fired " + FlarePalette.DisplayName(_selectedColor) + " flare", _selectedColor, 2.2f);
+                ShowToast("Fired " + FlarePalette.DisplayName(_sessionState.SelectedColor) + " flare", _sessionState.SelectedColor, 2.2f);
             });
         }
 
         private uint GenerateNonZeroFlareUid()
         {
             _localSeq++;
-            byte[] entropy = Guid.NewGuid().ToByteArray();
-            uint randBits = BitConverter.ToUInt32(entropy, 0);
-            uint uid = (randBits & 0xFFFF0000u) | (_localSeq & 0x0000FFFFu);
+            uint randBits = (uint)_uidRng.Next(1, 0x10000);
+            uint uid = (randBits << 16) | (_localSeq & 0xFFFFu);
             return uid == 0u ? 1u : uid;
         }
 
@@ -336,10 +523,15 @@ namespace SailwindSignalFlares
             _toastUntil = Time.unscaledTime + durationSec;
         }
 
-        private void OnGUI()
+        internal void OnRunnerGUI()
         {
             try
             {
+                if (_destroyed || !GameState.playing)
+                    return;
+                Event ev = Event.current;
+                if (ev == null || ev.type != EventType.Repaint)
+                    return;
                 if (string.IsNullOrEmpty(_toastText) || Time.unscaledTime > _toastUntil)
                     return;
 
@@ -363,7 +555,7 @@ namespace SailwindSignalFlares
                 GUI.DrawTexture(swatchRect, Texture2D.whiteTexture);
 
                 GUI.color = Color.white;
-                GUI.contentColor = new Color(0.95f, 0.90f, 0.80f, fade);
+                GUI.contentColor = new Color(1f, 1f, 1f, fade);
                 var labelRect = new Rect(rect.x + 32f, rect.y, rect.width - 40f, rect.height);
                 GUI.Label(labelRect, _toastText, _toastLabelStyle);
 
@@ -373,6 +565,12 @@ namespace SailwindSignalFlares
             catch
             {
             }
+        }
+
+        internal void OnRunnerApplicationQuit()
+        {
+            if (!_destroyed && _sessionState != null)
+                FlushPendingMaintenance(forceFlushColor: true, inSession: CoopModBridge.IsInSession);
         }
 
         private void EnsureToastStyle()
@@ -387,7 +585,7 @@ namespace SailwindSignalFlares
                 _toastBgTex.Apply();
             }
 
-            if (_toastBoxStyle == null)
+            if (_toastBoxStyle == null || _toastBoxStyle.normal.background == null)
             {
                 _toastBoxStyle = new GUIStyle(GUI.skin.box);
                 _toastBoxStyle.normal.background = _toastBgTex;
@@ -408,6 +606,32 @@ namespace SailwindSignalFlares
 
         private void OnDestroy()
         {
+            if (_destroyed) return;
+            _destroyed = true;
+
+            if (_sessionState != null)
+                FlushPendingMaintenance(forceFlushColor: true, inSession: false);
+
+            if (_cfgDefaultColor != null)
+                _cfgDefaultColor.SettingChanged -= OnDefaultColorConfigChanged;
+
+            if (_coop != null)
+            {
+                if (_onSessionStartedHandler != null) _coop.SessionStarted -= _onSessionStartedHandler;
+                if (_onSessionEndedHandler != null) _coop.SessionEnded -= _onSessionEndedHandler;
+                if (_onStateChangedHandler != null) _coop.StateChanged -= _onStateChangedHandler;
+            }
+
+            _pendingLaunches.Clear();
+            _dedup.Clear();
+
+            if (_runner != null)
+            {
+                _runner.Owner = null;
+                Destroy(_runner.gameObject);
+                _runner = null;
+            }
+
             if (_visuals != null)
             {
                 _visuals.Dispose();
@@ -419,6 +643,32 @@ namespace SailwindSignalFlares
             {
                 Destroy(_toastBgTex);
                 _toastBgTex = null;
+            }
+        }
+
+        [DefaultExecutionOrder(200)]
+        private sealed class SignalFlaresRunner : MonoBehaviour
+        {
+            internal SignalFlaresPlugin Owner;
+
+            private void Update()
+            {
+                if (Owner != null) Owner.OnRunnerUpdate();
+            }
+
+            private void LateUpdate()
+            {
+                if (Owner != null) Owner.OnRunnerLateUpdate();
+            }
+
+            private void OnGUI()
+            {
+                if (Owner != null) Owner.OnRunnerGUI();
+            }
+
+            private void OnApplicationQuit()
+            {
+                if (Owner != null) Owner.OnRunnerApplicationQuit();
             }
         }
     }

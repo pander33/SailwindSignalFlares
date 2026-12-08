@@ -1,20 +1,31 @@
 using System;
+using System.Reflection;
 using BepInEx.Logging;
+using SailwindSignalFlares.Core;
 using UnityEngine;
+using UnityEngine.Audio;
 
 namespace SailwindSignalFlares.Visuals
 {
     /// <summary>
-    /// Procedural 3D sound synthesis so the mod ships as a single self-contained C# DLL with no asset bundles.
+    /// Procedural 3D sound synthesis with custom 0-cutoff distance rolloff and Sailwind SFX AudioMixer
+    /// routing so sounds integrate cleanly without external AssetBundles.
     /// </summary>
     public static class FlareAudio
     {
         private const int SampleRate = 22050;
 
+        private static readonly FieldInfo FootstepsAudioField =
+            typeof(FootstepsAudio).GetField("audio", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
         private static bool _built;
         private static AudioClip _launchClip;
         private static AudioClip _ignitionPopClip;
         private static AudioClip _burnLoopClip;
+        private static AnimationCurve _customRolloffCurve;
+
+        private static AudioMixerGroup _cachedMixerGroup;
+        private static float _mixerProbeRetryAt;
 
         public static AudioClip LaunchClip
         {
@@ -45,25 +56,53 @@ namespace SailwindSignalFlares.Visuals
 
         public static void EnsureBuilt(ManualLogSource logger = null)
         {
-            if (_built) return;
-            _built = true;
+            if (_built && _launchClip != null && _ignitionPopClip != null && _burnLoopClip != null)
+                return;
 
             try
             {
-                _launchClip = BuildLaunchClip();
-                _ignitionPopClip = BuildIgnitionPopClip();
-                _burnLoopClip = BuildBurnSizzleLoopClip();
+                if (_launchClip == null)
+                    _launchClip = BuildLaunchClip();
+                if (_ignitionPopClip == null)
+                    _ignitionPopClip = BuildIgnitionPopClip();
+                if (_burnLoopClip == null)
+                    _burnLoopClip = BuildBurnSizzleLoopClip();
+
+                _built = _launchClip != null && _ignitionPopClip != null && _burnLoopClip != null;
             }
             catch (Exception ex)
             {
+                Dispose();
                 if (logger != null)
                     logger.LogWarning("[SignalFlares] Failed to build procedural audio clips: " + ex.Message);
             }
         }
 
+        public static void Configure3DAudioSource(AudioSource src, float minDistance, float maxDistance)
+        {
+            if (src == null) return;
+
+            EnsureRolloffCurve();
+            src.spatialBlend = 1f;
+            src.rolloffMode = AudioRolloffMode.Custom;
+            src.minDistance = Mathf.Max(1f, minDistance);
+            src.maxDistance = Mathf.Max(src.minDistance + 1f, maxDistance);
+            src.SetCustomCurve(AudioSourceCurveType.CustomRolloff, _customRolloffCurve);
+            src.dopplerLevel = 0f;
+
+            AudioMixerGroup mixer = ResolveWorldSfxMixerGroup();
+            if (mixer != null)
+                src.outputAudioMixerGroup = mixer;
+        }
+
         public static void PlayOneShot3D(AudioClip clip, Vector3 worldPos, float volume, float minDistance, float maxDistance)
         {
-            if (clip == null || volume <= 0.001f)
+            if (clip == null || volume <= 0.001f || Time.timeScale <= 0.0001f)
+                return;
+
+            Camera cam = FlareCoords.ResolveActiveCamera();
+            float clampedMax = Mathf.Max(Mathf.Max(1f, minDistance) + 1f, maxDistance);
+            if (cam != null && (cam.transform.position - worldPos).sqrMagnitude > clampedMax * clampedMax)
                 return;
 
             var go = new GameObject("SignalFlare_OneShotAudio");
@@ -72,16 +111,38 @@ namespace SailwindSignalFlares.Visuals
             go.transform.position = worldPos;
 
             AudioSource src = go.AddComponent<AudioSource>();
-            src.spatialBlend = 1f;
-            src.rolloffMode = AudioRolloffMode.Logarithmic;
-            src.minDistance = Mathf.Max(1f, minDistance);
-            src.maxDistance = Mathf.Max(src.minDistance + 1f, maxDistance);
-            src.dopplerLevel = 0.25f;
             src.playOnAwake = false;
+            Configure3DAudioSource(src, minDistance, clampedMax);
             src.volume = Mathf.Clamp01(volume);
             src.PlayOneShot(clip);
 
             UnityEngine.Object.Destroy(go, clip.length + 0.30f);
+        }
+
+        public static AudioMixerGroup ResolveWorldSfxMixerGroup()
+        {
+            if (_cachedMixerGroup != null)
+                return _cachedMixerGroup;
+
+            float now = Time.unscaledTime;
+            if (now < _mixerProbeRetryAt)
+                return null;
+            _mixerProbeRetryAt = now + 2.0f;
+
+            try
+            {
+                FootstepsAudio footsteps = UnityEngine.Object.FindObjectOfType<FootstepsAudio>();
+                if (footsteps != null && FootstepsAudioField != null)
+                {
+                    AudioSource template = FootstepsAudioField.GetValue(footsteps) as AudioSource;
+                    if (template != null && template.outputAudioMixerGroup != null)
+                        _cachedMixerGroup = template.outputAudioMixerGroup;
+                }
+            }
+            catch
+            {
+            }
+            return _cachedMixerGroup;
         }
 
         public static void Dispose()
@@ -90,6 +151,21 @@ namespace SailwindSignalFlares.Visuals
             DestroyClip(ref _ignitionPopClip);
             DestroyClip(ref _burnLoopClip);
             _built = false;
+        }
+
+        private static void EnsureRolloffCurve()
+        {
+            if (_customRolloffCurve != null)
+                return;
+
+            // Smooth inverse-like falloff that explicitly hits exact 0.0 at normalized distance 1.0
+            _customRolloffCurve = new AnimationCurve(
+                new Keyframe(0.00f, 1.00f),
+                new Keyframe(0.05f, 0.52f),
+                new Keyframe(0.15f, 0.24f),
+                new Keyframe(0.35f, 0.10f),
+                new Keyframe(0.65f, 0.03f),
+                new Keyframe(1.00f, 0.00f));
         }
 
         private static void DestroyClip(ref AudioClip clip)
@@ -132,6 +208,7 @@ namespace SailwindSignalFlares.Visuals
             }
 
             AudioClip clip = AudioClip.Create("SignalFlareLaunch", count, 1, SampleRate, false);
+            clip.hideFlags = HideFlags.HideAndDontSave;
             clip.SetData(samples, 0);
             return clip;
         }
@@ -162,6 +239,7 @@ namespace SailwindSignalFlares.Visuals
             }
 
             AudioClip clip = AudioClip.Create("SignalFlarePop", count, 1, SampleRate, false);
+            clip.hideFlags = HideFlags.HideAndDontSave;
             clip.SetData(samples, 0);
             return clip;
         }
@@ -199,6 +277,7 @@ namespace SailwindSignalFlares.Visuals
             }
 
             AudioClip clip = AudioClip.Create("SignalFlareBurnLoop", count, 1, SampleRate, false);
+            clip.hideFlags = HideFlags.HideAndDontSave;
             clip.SetData(samples, 0);
             return clip;
         }

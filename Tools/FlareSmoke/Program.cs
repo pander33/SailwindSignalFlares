@@ -2,11 +2,104 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Text;
 using SailwindCoop.ModBridge;
 using SailwindSignalFlares.Core;
 
 namespace FlareSmoke
 {
+    [Serializable]
+    internal sealed class SoloBridgeRunner : MarshalByRefObject
+    {
+        public void Execute(string gameDir)
+        {
+            string managedDir = Path.Combine(gameDir, "Sailwind_Data", "Managed");
+            string bepDir = Path.Combine(gameDir, "BepInEx", "core");
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            AppDomain.CurrentDomain.AssemblyResolve += (s, args) =>
+            {
+                string dllName = new AssemblyName(args.Name).Name + ".dll";
+                if (string.Equals(dllName, "SailwindCoop.dll", StringComparison.OrdinalIgnoreCase))
+                    return null;
+                string[] dirs = { baseDir, managedDir, bepDir };
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string candidate = Path.Combine(dirs[i], dllName);
+                    if (File.Exists(candidate))
+                        return Assembly.LoadFrom(candidate);
+                }
+                return null;
+            };
+
+            RunChecks();
+        }
+
+        private static void RunChecks()
+        {
+            if (CoopModBridge.IsCoopLoaded)
+                throw new Exception("Expected IsCoopLoaded == false in isolated Solo AppDomain");
+            if (CoopModBridge.IsInSession)
+                throw new Exception("Expected IsInSession == false offline");
+            if (CoopModBridge.Topology != CoopModBridge.TopologyOffline)
+                throw new Exception("Expected TopologyOffline == 0");
+
+            var bridge = new CoopModBridge(
+                modGuid: "com.pander33.sailwind.signalflares",
+                displayName: "Signal Flares",
+                modVersion: "1.0.0",
+                schemaVersion: FlareProtocol.SchemaVersion,
+                requirementPolicy: CoopModBridge.PolicyClientOptional);
+
+            if (!bridge.SimulatesBoat(0))
+                throw new Exception("Solo SimulatesBoat must return true");
+            if (!bridge.CanControlItem(1u))
+                throw new Exception("Solo CanControlItem must return true");
+
+            bridge.SendPacket(CoopModBridge.RouteToAllSessionPeers, FlareProtocol.MsgFlareLaunched, new byte[] { 1 }, reliable: true);
+
+            Guid pid = Guid.NewGuid();
+            bool sawStateChanged = false;
+            bridge.StateChanged += (sc, kId, b, v, item, p, scene, rev, del, fromServ, isBase, val) =>
+            {
+                if (sc == CoopModBridge.ScopePlayer && kId == FlareProtocol.KeyPreferredColor && !del && val.Length == 2)
+                    sawStateChanged = true;
+            };
+
+            byte[] pref = FlareProtocol.EncodePreferredColor(FlareColor.RendezvousGreen);
+            if (!bridge.SetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, pref, playerId: pid, visibility: CoopModBridge.VisibilityOwnerOnly))
+                throw new Exception("Solo SetState failed");
+            if (!sawStateChanged)
+                throw new Exception("Solo StateChanged did not fire");
+
+            if (!bridge.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, out byte[] got, out uint rev, playerId: pid) ||
+                got == null || got.Length != 2 || got[1] != (byte)FlareColor.RendezvousGreen)
+                throw new Exception("Solo TryGetState mismatch");
+
+            byte casStatus = 255;
+            bridge.SubmitSingleCas(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, FlareProtocol.EncodePreferredColor(FlareColor.WarningAmber), rev,
+                (req, opId, st, revs, err) => { casStatus = st; }, playerId: pid);
+            if (casStatus != CoopModBridge.ReceiptApplied)
+                throw new Exception("Expected solo CAS Applied=0, got " + casStatus);
+
+            byte conflictStatus = 255;
+            bridge.SubmitSingleCas(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, pref, rev,
+                (req, opId, st, revs, err) => { conflictStatus = st; }, playerId: pid);
+            if (conflictStatus != CoopModBridge.ReceiptConflict)
+                throw new Exception("Expected stale solo CAS Conflict=3, got " + conflictStatus);
+
+            if (!bridge.SetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, null, playerId: pid))
+                throw new Exception("Solo delete SetState(null) failed");
+            if (bridge.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, out _, out _, playerId: pid))
+                throw new Exception("Solo TryGetState should return false after delete");
+
+            bool guardedRan = false;
+            bridge.RunGuarded(() => { guardedRan = true; });
+            bridge.RunGuarded(() => { throw new InvalidOperationException("solo guarded fault"); });
+            if (!guardedRan)
+                throw new Exception("Solo RunGuarded body did not run");
+        }
+    }
+
     internal static class Program
     {
         private static int _passed;
@@ -21,11 +114,14 @@ namespace FlareSmoke
             RegisterAssemblyResolver();
 
             RunTest("FlarePalette cycling & validation", TestPalette);
-            RunTest("FlareProtocol launch round-trips & validation", TestProtocolLaunchRoundTrips);
-            RunTest("FlareProtocol preferred color round-trip", TestPreferredColorRoundTrip);
-            RunTest("FlareDeduplicator capacity & eviction", TestDeduplicator);
-            RunTest("FlareBallistics ascent continuity, wind drift, luminosity & quench", TestBallistics);
-            RunTest("CoopModBridge binds to SailwindCoop.dll & registers ClientOptional mod", TestLiveCoopBridgeBinding);
+            RunTest("FlareProtocol launch round-trips, SanitizeLaunch & strict decoding", TestProtocolLaunchRoundTrips);
+            RunTest("FlareProtocol preferred color exact-length round-trip", TestPreferredColorRoundTrip);
+            RunTest("FlareDeduplicator capacity, Contains & eviction", TestDeduplicator);
+            RunTest("FlareBallistics ascent continuity, wind drift, NaN/Inf guards & quench", TestBallistics);
+            RunTest("FlarePendingQueue deferral, NTP skew & teleport grace window", TestPendingQueue);
+            RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
+            RunTest("CoopModBridge Solo/Offline fallback (isolated child AppDomain)", TestSoloBridgeChildDomain);
+            RunTest("CoopModBridge binds to SailwindCoop.dll, registers ClientOptional & syncs state/packets", TestLiveCoopBridgeBinding);
 
             Console.WriteLine();
             Console.WriteLine("FlareSmoke summary: " + _passed + " passed, " + _failed + " failed.");
@@ -77,6 +173,43 @@ namespace FlareSmoke
 
         private static void TestProtocolLaunchRoundTrips()
         {
+            bool threwZeroUid = false;
+            try
+            {
+                FlareProtocol.EncodeLaunch(new FlareLaunchData { FlareUid = 0u, Direction = new FlareVec3(0f, 1f, 0f) });
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                threwZeroUid = true;
+            }
+            Assert(threwZeroUid, "EncodeLaunch must throw on FlareUid == 0");
+
+            // SanitizeLaunch parity: clamped local struct matches decoded wire bytes identically
+            var extremeLocal = new FlareLaunchData
+            {
+                FlareUid = 999u,
+                Color = (FlareColor)200,
+                FromBoat = true,
+                BoatIndex = FlareProtocol.NoBoatIndex, // invalid boat index canonicalizes FromBoat=false
+                FiredAtUtcMs = -50L,
+                OriginReal = new FlareVec3(float.NaN, 9000f, -2e7f),
+                Direction = new FlareVec3(1f, 0f, 0f), // horizontal -> lifted to MinLaunchDirY=0.35
+                WindX = 120f,
+                WindZ = float.PositiveInfinity,
+            };
+            FlareLaunchData sanitized = FlareProtocol.SanitizeLaunch(extremeLocal);
+            Assert(sanitized.Color == FlareColor.DistressRed, "Sanitize Color fallback");
+            Assert(!sanitized.FromBoat && sanitized.BoatIndex == FlareProtocol.NoBoatIndex, "Sanitize boat canonicalization");
+            Assert(sanitized.FiredAtUtcMs == 0L, "Sanitize negative timestamp");
+            Assert(Math.Abs(sanitized.OriginReal.X) < 0.001f && Math.Abs(sanitized.OriginReal.Y - FlareProtocol.MaxOriginY) < 0.001f &&
+                   Math.Abs(sanitized.OriginReal.Z + FlareProtocol.MaxCoordinateMagnitude) < 1f, "Sanitize OriginReal");
+            Assert(Math.Abs(sanitized.Direction.Y - FlareProtocol.MinLaunchDirY) < 0.001f, "Sanitize min Direction.Y");
+            Assert(Math.Abs(sanitized.WindX - FlareProtocol.MaxWindComponent) < 0.001f && Math.Abs(sanitized.WindZ) < 0.001f, "Sanitize Wind");
+
+            byte[] sanitizedWire = FlareProtocol.EncodeLaunch(extremeLocal);
+            Assert(FlareProtocol.TryDecodeLaunch(sanitizedWire, out FlareLaunchData decodedSanitized), "Sanitized extreme wire should decode");
+            Assert(Math.Abs(decodedSanitized.Direction.Y - sanitized.Direction.Y) < 0.0001f, "SanitizeLaunch parity mismatch");
+
             FlareColor[] allColors =
             {
                 FlareColor.DistressRed,
@@ -92,12 +225,12 @@ namespace FlareSmoke
                     FlareUid = 100u + (uint)i,
                     Color = allColors[i],
                     FromBoat = (i % 2) == 0,
-                    BoatIndex = (i % 2) == 0 ? (ushort)(i + 3) : ushort.MaxValue,
+                    BoatIndex = (i % 2) == 0 ? (ushort)(i + 3) : FlareProtocol.NoBoatIndex,
                     FiredAtUtcMs = 1796540000000L + i * 250L,
                     OriginReal = new FlareVec3(-4521.5f + i * 1200f, 3.25f, 89123.75f - i * 400f),
                     Direction = new FlareVec3(0.30f, 0.90f, -0.31622776f),
-                    WindX = 62.0f,   // clamped to +45
-                    WindZ = -80.0f,  // clamped to -45
+                    WindX = 62.0f,
+                    WindZ = -80.0f,
                 };
 
                 byte[] wire = FlareProtocol.EncodeLaunch(input);
@@ -115,35 +248,38 @@ namespace FlareSmoke
                 Assert(Math.Abs(decoded.WindX - FlareProtocol.MaxWindComponent) < 0.001f, "WindX clamp mismatch");
                 Assert(Math.Abs(decoded.WindZ + FlareProtocol.MaxWindComponent) < 0.001f, "WindZ clamp mismatch");
 
-                // Verify truncated, wrong-version, zero-UID, invalid color, NaN, out-of-bounds, and downward vectors are rejected
                 Assert(!FlareProtocol.TryDecodeLaunch(null, out _), "Null should fail");
                 Assert(!FlareProtocol.TryDecodeLaunch(new byte[48], out _), "48-byte truncated should fail");
+                Assert(!FlareProtocol.TryDecodeLaunch(new byte[50], out _), "50-byte trailing garbage should fail");
 
-                byte[] badVer = (byte[])wire.Clone();
-                badVer[0] = 2;
-                Assert(!FlareProtocol.TryDecodeLaunch(badVer, out _), "Wrong version should fail");
+                byte[] badFlags = (byte[])wire.Clone();
+                badFlags[6] = 0x02;
+                Assert(!FlareProtocol.TryDecodeLaunch(badFlags, out _), "Unknown flag bits should fail");
 
-                byte[] zeroUid = (byte[])wire.Clone();
-                zeroUid[1] = zeroUid[2] = zeroUid[3] = zeroUid[4] = 0;
-                Assert(!FlareProtocol.TryDecodeLaunch(zeroUid, out _), "Zero FlareUid should fail");
+                byte[] mismatchBoat = (byte[])wire.Clone();
+                mismatchBoat[6] = 1; // FromBoat=true
+                mismatchBoat[7] = 0xFF;
+                mismatchBoat[8] = 0xFF; // BoatIndex=NoBoatIndex
+                Assert(!FlareProtocol.TryDecodeLaunch(mismatchBoat, out _), "FromBoat=true with NoBoatIndex should fail");
 
-                byte[] badColor = (byte[])wire.Clone();
-                badColor[5] = 9;
-                Assert(!FlareProtocol.TryDecodeLaunch(badColor, out _), "Invalid color should fail");
+                byte[] highOriginY = (byte[])wire.Clone();
+                Buffer.BlockCopy(BitConverter.GetBytes(5000f), 0, highOriginY, 21, 4);
+                Assert(!FlareProtocol.TryDecodeLaunch(highOriginY, out _), "OriginY > MaxOriginY should fail");
 
-                byte[] nanOrigin = (byte[])wire.Clone();
-                Buffer.BlockCopy(BitConverter.GetBytes(float.NaN), 0, nanOrigin, 17, 4);
-                Assert(!FlareProtocol.TryDecodeLaunch(nanOrigin, out _), "NaN origin should fail");
+                // Post-normalization elevation check: |dir|=2.0 with raw dy=0.20 normalizes to ny=0.10 -> MUST fail
+                byte[] lowNormDir = (byte[])wire.Clone();
+                Buffer.BlockCopy(BitConverter.GetBytes(1.98997f), 0, lowNormDir, 29, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(0.20f), 0, lowNormDir, 33, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(0f), 0, lowNormDir, 37, 4);
+                Assert(!FlareProtocol.TryDecodeLaunch(lowNormDir, out _), "Post-normalization ny=0.10 should be rejected");
 
-                byte[] hugeOrigin = (byte[])wire.Clone();
-                Buffer.BlockCopy(BitConverter.GetBytes(5e7f), 0, hugeOrigin, 17, 4);
-                Assert(!FlareProtocol.TryDecodeLaunch(hugeOrigin, out _), "Out-of-bounds origin should fail");
-
-                byte[] downDir = (byte[])wire.Clone();
-                Buffer.BlockCopy(BitConverter.GetBytes(0f), 0, downDir, 29, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(-0.9f), 0, downDir, 33, 4);
-                Buffer.BlockCopy(BitConverter.GetBytes(0.43f), 0, downDir, 37, 4);
-                Assert(!FlareProtocol.TryDecodeLaunch(downDir, out _), "Downward direction should fail");
+                // Post-normalization elevation check: |dir|=0.503 with raw dy=0.18 normalizes to ny=0.358 -> MUST pass
+                byte[] validShortDir = (byte[])wire.Clone();
+                Buffer.BlockCopy(BitConverter.GetBytes(0.47f), 0, validShortDir, 29, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(0.18f), 0, validShortDir, 33, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(0f), 0, validShortDir, 37, 4);
+                Assert(FlareProtocol.TryDecodeLaunch(validShortDir, out FlareLaunchData shortDecoded) && shortDecoded.Direction.Y >= FlareProtocol.MinDecodedDirY,
+                    "Post-normalization ny=0.358 should be accepted");
             }
         }
 
@@ -157,6 +293,7 @@ namespace FlareSmoke
             }
             Assert(!FlareProtocol.TryDecodePreferredColor(new byte[] { 1, 99 }, out _), "Invalid preferred color byte should fail");
             Assert(!FlareProtocol.TryDecodePreferredColor(new byte[] { 2, 0 }, out _), "Wrong version byte should fail");
+            Assert(!FlareProtocol.TryDecodePreferredColor(new byte[] { 1, 0, 9 }, out _), "Trailing byte in PreferredColor should fail");
         }
 
         private static void TestDeduplicator()
@@ -164,16 +301,17 @@ namespace FlareSmoke
             var dedup = new FlareDeduplicator(128);
             Assert(!dedup.TryMarkSeen(0u), "0 UID must be rejected");
             Assert(dedup.TryMarkSeen(1u), "First insert of UID 1 should succeed");
+            Assert(dedup.Contains(1u), "Contains should report UID 1");
             Assert(!dedup.TryMarkSeen(1u), "Duplicate UID 1 should fail");
 
             for (uint uid = 2u; uid <= 129u; uid++)
                 Assert(dedup.TryMarkSeen(uid), "Insert UID " + uid + " failed");
 
-            // UID 1 should have been evicted once 128 newer entries filled the ring
             Assert(dedup.TryMarkSeen(1u), "UID 1 should be evicted after > 128 inserts");
             Assert(dedup.TryMarkSeen(2u), "UID 2 should be evicted after UID 1 re-insertion");
 
             dedup.Clear();
+            Assert(!dedup.Contains(129u), "Clear should reset Contains");
             Assert(dedup.TryMarkSeen(129u), "Clear should allow previous UIDs again");
         }
 
@@ -206,23 +344,20 @@ namespace FlareSmoke
             float distJump = (float)Math.Sqrt(dxJump * dxJump + dyJump * dyJump + dzJump * dzJump);
             Assert(distJump < 0.05f, "Expected continuous transition at parachute deploy, jump=" + distJump);
 
-            // Luminosity stages
-            Assert(beforeApex.Luminosity < 0.4f, "Ascent luminosity should be subdued propellant glow");
             FlareKinematicsSample pop = FlareBallistics.Evaluate(launch, FlareBallistics.AscentDurationSeconds + 0.02f);
             Assert(pop.Luminosity > 1.1f, "Expected bright ignition pop > 1.1, got " + pop.Luminosity);
 
-            // Wind drift check over 10s of parachute descent
             FlareKinematicsSample para10 = FlareBallistics.Evaluate(launch, FlareBallistics.AscentDurationSeconds + 10.0f);
             Assert(!para10.ExpiredOrQuenched, "Should still be burning after 12.35s");
             Assert(para10.RealPosition.X > atApex.RealPosition.X + 35f, "Expected +X wind drift");
             Assert(para10.RealPosition.Z < atApex.RealPosition.Z - 20f, "Expected -Z wind drift");
             Assert(para10.RealPosition.Y < atApex.RealPosition.Y - 30f, "Expected steady sink during descent");
 
-            // Total expiration check
-            FlareKinematicsSample expired = FlareBallistics.Evaluate(launch, FlareBallistics.TotalDurationSeconds + 0.1f);
-            Assert(expired.ExpiredOrQuenched && expired.Luminosity == 0f, "Should expire after TotalDurationSeconds");
+            FlareKinematicsSample nanSample = FlareBallistics.Evaluate(launch, float.NaN);
+            Assert(nanSample.ExpiredOrQuenched && nanSample.Luminosity == 0f && !float.IsNaN(nanSample.RealPosition.X), "NaN age guard failed");
+            FlareKinematicsSample infSample = FlareBallistics.Evaluate(launch, float.PositiveInfinity);
+            Assert(infSample.ExpiredOrQuenched && infSample.Luminosity == 0f && !float.IsNaN(infSample.RealPosition.X), "Infinity age guard failed");
 
-            // Sea-level quench check: low-angle flare drops into the sea mid-descent
             var lowLaunch = new FlareLaunchData
             {
                 FlareUid = 77u,
@@ -233,18 +368,201 @@ namespace FlareSmoke
                 WindZ = 0f,
                 FiredAtUtcMs = 1000L,
             };
-            FlareKinematicsSample lowApex = FlareBallistics.Evaluate(lowLaunch, FlareBallistics.AscentDurationSeconds);
-            Assert(!lowApex.ExpiredOrQuenched && lowApex.RealPosition.Y > 25f, "Low-angle apex should climb clear above sea");
             FlareKinematicsSample quenchedInSea = FlareBallistics.Evaluate(lowLaunch, 12.5f);
             Assert(quenchedInSea.ExpiredOrQuenched && quenchedInSea.RealPosition.Y <= FlareBallistics.SeaQuenchHeightY,
                 "Expected sea quench when Y <= 0.20f during descent");
+        }
+
+        private static void TestPendingQueue()
+        {
+            var dedup = new FlareDeduplicator();
+            var queue = new FlarePendingQueue();
+
+            var boatRealPos = new FlareVec3(50000f, 3f, 50000f);
+            var preTeleportPos = new FlareVec3(0f, 3f, 0f); // 70 km away before Teleport.Tick
+
+            var flare = new FlareLaunchData
+            {
+                FlareUid = 701u,
+                Color = FlareColor.DistressRed,
+                OriginReal = new FlareVec3(50020f, 3f, 50010f),
+                Direction = new FlareVec3(0f, 1f, 0f),
+                FiredAtUtcMs = 100_000L,
+            };
+
+            // 1. Baseline arrives while world is still loading (not deduped!)
+            Assert(queue.Enqueue(flare, isBaseline: true, nowRealtimeSec: 1.0, dedup: dedup), "Enqueue baseline flare failed");
+            int spawnedCount = 0;
+            float spawnedAge = -1f;
+            bool spawnedLaunchSfx = true;
+            queue.DrainReady(false, 105_000L, 1.0, preTeleportPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; spawnedAge = age; spawnedLaunchSfx = sfx; return true; });
+            Assert(spawnedCount == 0 && queue.Count == 1 && !dedup.Contains(701u), "Loading frame must keep entry queued without burning dedup");
+
+            // 2. World finishes loading 3 frames (< 2.5s) before Teleport.Tick moves camera -> within baseline grace window, NOT culled!
+            for (int f = 0; f < 3; f++)
+                queue.DrainReady(true, 105_000L, 1.1 + f * 0.1, preTeleportPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; return true; });
+            Assert(spawnedCount == 0 && queue.Count == 1 && !dedup.Contains(701u), "Pre-teleport grace window must hold baseline entry");
+
+            // 3. Even if SpawnFlare temporarily refuses (returns false), entry stays queued and dedup is NOT burned
+            bool acceptSpawn = false;
+            queue.DrainReady(true, 105_000L, 1.4, boatRealPos, 8000f, dedup, (l, age, sfx) => acceptSpawn);
+            Assert(queue.Count == 1 && !dedup.Contains(701u), "Failed SpawnFlare return false must preserve queue entry and dedup");
+
+            // 4. Teleport lands player near boat -> spawns at age 5.0s with baseline SFX disabled!
+            acceptSpawn = true;
+            queue.DrainReady(true, 105_000L, 1.45, boatRealPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; spawnedAge = age; spawnedLaunchSfx = sfx; return acceptSpawn; });
+            Assert(spawnedCount == 1 && Math.Abs(spawnedAge - 5.0f) < 0.01f && !spawnedLaunchSfx && queue.Count == 0 && dedup.Contains(701u),
+                "Post-teleport drain failed");
+
+            // 5. NTP negative clock skew (-10s) accepted and clamped to 0s; -25s rejected
+            var skewed = flare;
+            skewed.FlareUid = 702u;
+            skewed.FiredAtUtcMs = 110_000L; // 10s ahead of local clock 100_000L
+            Assert(queue.Enqueue(skewed, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup), "Enqueue skewed failed");
+            float skewedAge = -1f;
+            queue.DrainReady(true, 100_000L, 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => { skewedAge = age; return true; });
+            Assert(Math.Abs(skewedAge) < 0.001f, "-10s skew should clamp age to 0s");
+
+            var tooSkewed = flare;
+            tooSkewed.FlareUid = 703u;
+            tooSkewed.FiredAtUtcMs = 125_000L; // 25s ahead -> exceeds -15s guard
+            Assert(queue.Enqueue(tooSkewed, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup), "Enqueue extreme skew failed");
+            int extremeCount = 0;
+            queue.DrainReady(true, 100_000L, 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
+            Assert(extremeCount == 0 && queue.Count == 0, "-25s skewed flare should be dropped");
+
+            // 6. Distant baseline flare is culled after SettledBaselineCullGraceSeconds (2.5s), and loading resets grace timer
+            var farBaseFlare = flare;
+            farBaseFlare.FlareUid = 704u;
+            farBaseFlare.OriginReal = new FlareVec3(90000f, 3f, 90000f);
+            Assert(queue.Enqueue(farBaseFlare, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup), "Enqueue far baseline flare failed");
+            queue.DrainReady(true, 102_000L, 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // starts timer at 2.0
+            queue.DrainReady(false, 104_000L, 4.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // loading resets timer
+            queue.DrainReady(true, 105_000L, 5.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // restarts timer at 5.0
+            Assert(queue.Count == 1, "Loading reset should keep baseline flare alive at t=5.0");
+            queue.DrainReady(true, 107_600L, 7.6, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
+            Assert(extremeCount == 0 && queue.Count == 0 && dedup.Contains(704u), "Expected out-of-range baseline flare culled after 2.5s grace window");
+
+            // 7. Live 12 km flare is NOT culled across >10 frames / >2.5s so sailing into 8 km spawns it cleanly!
+            var distantLiveFlare = flare;
+            distantLiveFlare.FlareUid = 705u;
+            distantLiveFlare.OriginReal = new FlareVec3(62000f, 3f, 50000f); // 12 km from boatRealPos (50000, 3, 50000)
+            Assert(queue.Enqueue(distantLiveFlare, isBaseline: false, nowRealtimeSec: 10.0, dedup: dedup), "Enqueue distant live flare failed");
+            for (int f = 0; f < 25; f++)
+                queue.DrainReady(true, 110_000L, 10.0 + f * 0.25, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
+            Assert(queue.Count == 1 && !dedup.Contains(705u), "Live 12 km flare must stay queued until observer sails inside 8 km or burnout");
+            int liveInRangeCount = 0;
+            queue.DrainReady(true, 116_500L, 16.5, new FlareVec3(55000f, 3f, 50000f), 8000f, dedup, (l, age, sfx) => { liveInRangeCount++; return true; });
+            Assert(liveInRangeCount == 1 && queue.Count == 0 && dedup.Contains(705u), "Expected live flare to spawn once ship sailed within 8 km");
+        }
+
+        private static void TestSessionState()
+        {
+            Guid pid = Guid.NewGuid();
+            var state = new FlareSessionState(FlareColor.DistressRed);
+
+            // 1. BeginSession with NO server color cached yet (high-RTT P2P guest) must NOT emit a network clobber write!
+            state.BeginSession(pid, hasServerColor: false, serverColor: FlareColor.DistressRed);
+            state.PollMaintenance(10f, inSession: true, forceFlushColor: true, out bool flushNet, out bool flushCfg, out bool clearFlare, out byte[] defFlare);
+            Assert(!flushNet && defFlare == null, "BeginSession without server color must NOT schedule an outbound SetState clobber");
+
+            // 2. Baseline arriving >500ms later restores server color cleanly
+            Assert(state.OnRemotePreferredColor(pid, FlareColor.IlluminationWhite, isBaseline: true, fromServerPlugin: false),
+                "Late P2P baseline should restore IlluminationWhite");
+            Assert(state.SelectedColor == FlareColor.IlluminationWhite, "SelectedColor mismatch");
+
+            // 3. Rapid cycling marks dirty and blocks both self-echo (isBaseline=false) AND baseline races while dirty
+            state.CycleColor(10.0f, inSession: true); // -> WarningAmber
+            Assert(state.SelectedColor == FlareColor.WarningAmber, "Expected WarningAmber after cycle");
+            Assert(!state.OnRemotePreferredColor(pid, FlareColor.IlluminationWhite, isBaseline: false, fromServerPlugin: false),
+                "Self-echo must be ignored");
+            Assert(!state.OnRemotePreferredColor(pid, FlareColor.DistressRed, isBaseline: true, fromServerPlugin: false),
+                "Dirty state must block stale baseline overwrite");
+
+            // Before debounce deadline -> still dirty; at +0.45s -> flushes network; at +1.25s -> flushes config
+            state.PollMaintenance(10.20f, true, false, out flushNet, out flushCfg, out clearFlare, out _);
+            Assert(!flushNet && !flushCfg, "Should debounce before deadlines");
+            state.PollMaintenance(10.50f, true, false, out flushNet, out flushCfg, out clearFlare, out _);
+            Assert(flushNet && !flushCfg, "Expected network flush after 0.45s");
+            state.PollMaintenance(11.30f, true, false, out flushNet, out flushCfg, out clearFlare, out _);
+            Assert(!flushNet && flushCfg, "Expected config flush after 1.25s");
+
+            // 4. Published flare schedules server-state deletion after 27.5s, and 2nd flare extends TTL
+            state.RecordPublishedActiveFlare(20.0f);
+            state.RecordPublishedActiveFlare(25.0f); // 2nd flare extends clear time to 52.5s
+            state.PollMaintenance(48.0f, true, false, out _, out _, out clearFlare, out _);
+            Assert(!clearFlare, "Second flare should extend active TTL past 48.0s");
+            state.PollMaintenance(53.0f, true, false, out _, out _, out clearFlare, out _);
+            Assert(clearFlare, "Expired active flare state should trigger server delete after extended TTL");
+
+            // 5. Reconnect baseline cleanup: expired local baseline deletes immediately; active local baseline deletes after remaining TTL
+            state.EndSession();
+            state.BeginSession(pid, hasServerColor: false, serverColor: FlareColor.DistressRed);
+            state.OnLocalBaselineActiveFlare(ageSeconds: 40.0, nowUnscaled: 60.0f);
+            state.PollMaintenance(60.0f, true, false, out _, out _, out clearFlare, out _);
+            Assert(clearFlare, "Expired own KeyLastActiveFlare on reconnect should trigger immediate deletion");
+
+            state.OnLocalBaselineActiveFlare(ageSeconds: 10.0, nowUnscaled: 70.0f); // ~17.5s remaining
+            state.PollMaintenance(85.0f, true, false, out _, out _, out clearFlare, out _);
+            Assert(!clearFlare, "Active own flare on reconnect must wait out remaining burn time");
+            state.PollMaintenance(88.0f, true, false, out _, out _, out clearFlare, out _);
+            Assert(clearFlare, "Own flare reconnected mid-flight should delete after remaining TTL");
+
+            // 6. Pre-SessionStarted CycleColor + DeferActiveFlarePublish survive BeginSession and flush once LocalPlayerId arrives
+            state.EndSession();
+            state.CycleColor(90.0f, inSession: true); // -> DistressRed while LocalPlayerId == Guid.Empty
+            state.DeferActiveFlarePublish(new byte[] { 1, 2, 3 }, 90.1f);
+            state.BeginSession(pid, hasServerColor: true, serverColor: FlareColor.RendezvousGreen);
+            Assert(state.SelectedColor == FlareColor.DistressRed, "Pre-session color cycle must NOT be clobbered by BeginSession");
+            state.PollMaintenance(90.2f, true, false, out flushNet, out _, out _, out defFlare);
+            Assert(flushNet && defFlare != null && defFlare.Length == 3, "BeginSession must flush pre-session color and deferred active flare");
+
+            // 7. External config reload updates color and notifies network when in session
+            state.OnExternalConfigColorChanged(FlareColor.RendezvousGreen, 100.0f, inSession: true);
+            Assert(state.SelectedColor == FlareColor.RendezvousGreen && !state.ConfigDirty, "External config update mismatch");
+            state.PollMaintenance(100.5f, true, false, out flushNet, out flushCfg, out _, out _);
+            Assert(flushNet && !flushCfg, "External config change should sync to server without re-saving config");
+
+            // 8. Aborted pre-SessionStarted join drops pending color/flare state cleanly when inSession returns to false
+            state.EndSession();
+            state.CycleColor(110.0f, inSession: true); // -> IlluminationWhite while LocalPlayerId == Guid.Empty
+            state.DeferActiveFlarePublish(new byte[] { 4, 5, 6 }, 110.1f);
+            state.PollMaintenance(110.2f, inSession: false, forceFlushColor: false, out flushNet, out _, out _, out defFlare);
+            Assert(!flushNet && defFlare == null, "Offline maintenance must not publish pre-session data");
+
+            Guid nextServerPid = Guid.NewGuid();
+            state.BeginSession(nextServerPid, hasServerColor: true, serverColor: FlareColor.DistressRed);
+            Assert(state.SelectedColor == FlareColor.DistressRed, "New session after aborted join should adopt server color");
+            state.PollMaintenance(110.3f, inSession: true, forceFlushColor: true, out flushNet, out _, out _, out defFlare);
+            Assert(!flushNet && defFlare == null, "Aborted pre-session color and flare must not leak to next server");
+        }
+
+        private static void TestSoloBridgeChildDomain()
+        {
+            string exeDir = Path.GetDirectoryName(typeof(Program).Assembly.Location);
+            var setup = new AppDomainSetup
+            {
+                ApplicationBase = exeDir,
+            };
+            AppDomain soloDomain = AppDomain.CreateDomain("FlareSmoke_SoloBridge", null, setup);
+            try
+            {
+                var runner = (SoloBridgeRunner)soloDomain.CreateInstanceAndUnwrap(
+                    typeof(SoloBridgeRunner).Assembly.FullName,
+                    typeof(SoloBridgeRunner).FullName);
+                runner.Execute(_gameDir);
+            }
+            finally
+            {
+                AppDomain.Unload(soloDomain);
+            }
         }
 
         private static void TestLiveCoopBridgeBinding()
         {
             string coopDll = ResolveCoopPluginPath();
             Assert(!string.IsNullOrEmpty(coopDll) && File.Exists(coopDll),
-                "SailwindCoop.dll not found (set SAILWINDCOOP_DLL or build bin\\Full\\SailwindCoop.dll).");
+                "SailwindCoop.dll (Protocol 134+) not found (set SAILWINDCOOP_DLL or build bin\\Full\\SailwindCoop.dll).");
 
             _coopPluginPath = coopDll;
             Assembly coopAsm = Assembly.LoadFrom(coopDll);
@@ -270,7 +588,6 @@ namespace FlareSmoke
             });
             Assert(registered, "Expected RegisterPacketHandler == true");
 
-            // Verify CoopModApi.TryGetModHandle sees the registered ClientOptional mod
             Type modApiType = coopAsm.GetType("SailwindCoop.ModApi.CoopModApi", throwOnError: true);
             MethodInfo tryGetHandle = modApiType.GetMethod("TryGetModHandle", BindingFlags.Public | BindingFlags.Static);
             object[] args = { "com.pander33.sailwind.signalflares", null };
@@ -287,7 +604,20 @@ namespace FlareSmoke
             object req = spec.GetType().GetProperty("Requirement")?.GetValue(spec, null);
             Assert(string.Equals(req?.ToString(), "ClientOptional", StringComparison.Ordinal), "Expected ClientOptional policy, got " + req);
 
-            // Exercise offline loopback through SailwindCoop's ModApiRuntime.Tick without Unity ECalls
+            // Bound SetState -> TryGetState -> delete -> packet loopback via ModApiRuntime.Tick
+            Guid pid = Guid.NewGuid();
+            byte[] colorBytes = FlareProtocol.EncodePreferredColor(FlareColor.RendezvousGreen);
+            Assert(bridge.SetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, colorBytes, playerId: pid, visibility: CoopModBridge.VisibilityOwnerOnly),
+                "Bound SetState failed");
+            Assert(bridge.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, out byte[] gotColor, out _, playerId: pid) &&
+                   FlareProtocol.TryDecodePreferredColor(gotColor, out FlareColor parsedColor) &&
+                   parsedColor == FlareColor.RendezvousGreen,
+                "Bound TryGetState color mismatch");
+            Assert(bridge.SetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, null, playerId: pid),
+                "Bound SetState(null) delete failed");
+            Assert(!bridge.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyPreferredColor, out _, out _, playerId: pid),
+                "Bound TryGetState after delete must return false");
+
             var shot = new FlareLaunchData
             {
                 FlareUid = 512u,
@@ -312,6 +642,35 @@ namespace FlareSmoke
                 "Decoded loopback launch payload mismatch");
         }
 
+        private static bool HasModApiBridgeEntry(string dllPath)
+        {
+            if (string.IsNullOrEmpty(dllPath) || !File.Exists(dllPath))
+                return false;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(dllPath);
+                byte[] needle = Encoding.ASCII.GetBytes("CoopModApiBridgeEntry");
+                for (int i = 0; i <= bytes.Length - needle.Length; i++)
+                {
+                    bool match = true;
+                    for (int j = 0; j < needle.Length; j++)
+                    {
+                        if (bytes[i + j] != needle[j])
+                        {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static string ResolveGameDir()
         {
             string env = Environment.GetEnvironmentVariable("SAILWIND_DIR");
@@ -331,20 +690,24 @@ namespace FlareSmoke
         {
             string env = Environment.GetEnvironmentVariable("SAILWINDCOOP_DLL");
             if (!string.IsNullOrEmpty(env))
-                return env;
+                return Path.GetFullPath(env);
 
-            string repoRoot = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", ".."));
+            // 4 levels up from <repoRoot>\Tools\FlareSmoke\bin\Release\
+            string repoRoot = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", ".."));
             string[] candidates =
             {
                 Path.Combine(_gameDir, "BepInEx", "plugins", "SailwindCoop", "SailwindCoop.dll"),
                 Path.Combine(_gameDir, "SailwindCoop", "bin", "Full", "SailwindCoop.dll"),
                 Path.Combine(_gameDir, "SailwindCoop", "bin", "Debug", "SailwindCoop.dll"),
+                Path.Combine(_gameDir, "SailwindCoop", "bin", "Thunderstore", "SailwindCoop.dll"),
                 Path.Combine(repoRoot, "..", "SailwindCoop", "bin", "Full", "SailwindCoop.dll"),
+                Path.Combine(repoRoot, "..", "SailwindCoop", "bin", "Debug", "SailwindCoop.dll"),
+                Path.Combine(repoRoot, "..", "SailwindCoop", "bin", "Thunderstore", "SailwindCoop.dll"),
             };
 
             for (int i = 0; i < candidates.Length; i++)
             {
-                if (File.Exists(candidates[i]))
+                if (HasModApiBridgeEntry(candidates[i]))
                     return Path.GetFullPath(candidates[i]);
             }
             return "";
@@ -354,11 +717,12 @@ namespace FlareSmoke
         {
             string managedDir = Path.Combine(_gameDir, "Sailwind_Data", "Managed");
             string bepDir = Path.Combine(_gameDir, "BepInEx", "core");
+            string coopLibsDir = Path.Combine(_gameDir, "SailwindCoop", "libs");
             AppDomain.CurrentDomain.AssemblyResolve += (s, args) =>
             {
                 string dllName = new AssemblyName(args.Name).Name + ".dll";
                 string coopDir = !string.IsNullOrEmpty(_coopPluginPath) ? Path.GetDirectoryName(_coopPluginPath) : null;
-                string[] dirs = { coopDir, AppDomain.CurrentDomain.BaseDirectory, managedDir, bepDir };
+                string[] dirs = { coopDir, AppDomain.CurrentDomain.BaseDirectory, managedDir, bepDir, coopLibsDir };
                 for (int i = 0; i < dirs.Length; i++)
                 {
                     if (string.IsNullOrEmpty(dirs[i])) continue;

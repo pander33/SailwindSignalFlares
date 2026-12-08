@@ -1,0 +1,373 @@
+using System;
+using System.Collections.Generic;
+
+namespace SailwindSignalFlares.Core
+{
+    /// <summary>
+    /// Buffers incoming live and baseline flare launches until the local world, floating origin, and
+    /// post-join teleport settle so pre-teleport 8 km horizon checks do not prematurely cull active flares.
+    /// Live cross-bubble flares wait until burnout so ships sailing into 8 km range still render them;
+    /// distant baseline flares use a 2.5 s settled grace window after join/teleport. Pure C#.
+    /// </summary>
+    public sealed class FlarePendingQueue
+    {
+        public const int MaxPending = 32;
+        public const double SettledBaselineCullGraceSeconds = 2.5;
+        public const double BaselineMaxNegativeSkewSeconds = 15.0;
+
+        private sealed class Entry
+        {
+            public FlareLaunchData Launch;
+            public bool IsBaseline;
+            public double ReceivedRealtimeSec;
+            public double FirstSettledOutOfRangeRealtimeSec;
+        }
+
+        private readonly List<Entry> _entries = new List<Entry>();
+
+        public int Count => _entries.Count;
+
+        public bool Enqueue(in FlareLaunchData launch, bool isBaseline, double nowRealtimeSec, FlareDeduplicator dedup)
+        {
+            if (launch.FlareUid == 0u)
+                return false;
+            if (dedup != null && dedup.Contains(launch.FlareUid))
+                return false;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                if (_entries[i].Launch.FlareUid == launch.FlareUid)
+                    return false;
+            }
+
+            if (_entries.Count >= MaxPending)
+                _entries.RemoveAt(0);
+
+            _entries.Add(new Entry
+            {
+                Launch = launch,
+                IsBaseline = isBaseline,
+                ReceivedRealtimeSec = nowRealtimeSec,
+                FirstSettledOutOfRangeRealtimeSec = -1.0,
+            });
+            return true;
+        }
+
+        public void DrainReady(
+            bool worldReady,
+            long nowUtcMs,
+            double nowRealtimeSec,
+            in FlareVec3 observerRealPos,
+            float horizonMeters,
+            FlareDeduplicator dedup,
+            Func<FlareLaunchData, float, bool, bool> spawnAction)
+        {
+            if (_entries.Count == 0)
+                return;
+
+            double maxDistSq = (double)horizonMeters * horizonMeters;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                Entry entry = _entries[i];
+                if (dedup != null && dedup.Contains(entry.Launch.FlareUid))
+                {
+                    _entries.RemoveAt(i--);
+                    continue;
+                }
+
+                float ageSeconds;
+                if (entry.IsBaseline)
+                {
+                    double rawAge = (nowUtcMs - entry.Launch.FiredAtUtcMs) * 0.001;
+                    if (rawAge < -BaselineMaxNegativeSkewSeconds || rawAge >= FlareBallistics.TotalDurationSeconds - 0.5)
+                    {
+                        _entries.RemoveAt(i--);
+                        continue;
+                    }
+                    ageSeconds = rawAge < 0.0 ? 0f : (float)rawAge;
+                }
+                else
+                {
+                    double liveAge = nowRealtimeSec - entry.ReceivedRealtimeSec;
+                    if (liveAge < -0.1 || liveAge >= FlareBallistics.TotalDurationSeconds - 0.5)
+                    {
+                        _entries.RemoveAt(i--);
+                        continue;
+                    }
+                    ageSeconds = (float)(liveAge < 0.0 ? 0.0 : liveAge);
+                }
+
+                if (!worldReady)
+                {
+                    entry.FirstSettledOutOfRangeRealtimeSec = -1.0;
+                    continue;
+                }
+
+                FlareKinematicsSample sample = FlareBallistics.Evaluate(entry.Launch, ageSeconds);
+                if (sample.ExpiredOrQuenched)
+                {
+                    if (dedup != null) dedup.TryMarkSeen(entry.Launch.FlareUid);
+                    _entries.RemoveAt(i--);
+                    continue;
+                }
+
+                double dx = (double)sample.RealPosition.X - observerRealPos.X;
+                double dy = (double)sample.RealPosition.Y - observerRealPos.Y;
+                double dz = (double)sample.RealPosition.Z - observerRealPos.Z;
+                double distSq = dx * dx + dy * dy + dz * dz;
+
+                if (distSq <= maxDistSq)
+                {
+                    bool spawned = spawnAction == null || spawnAction(entry.Launch, ageSeconds, !entry.IsBaseline);
+                    if (spawned)
+                    {
+                        if (dedup != null) dedup.TryMarkSeen(entry.Launch.FlareUid);
+                        _entries.RemoveAt(i--);
+                        continue;
+                    }
+                }
+
+                if (entry.IsBaseline)
+                {
+                    if (entry.FirstSettledOutOfRangeRealtimeSec < 0.0)
+                        entry.FirstSettledOutOfRangeRealtimeSec = nowRealtimeSec;
+                    else if (nowRealtimeSec - entry.FirstSettledOutOfRangeRealtimeSec >= SettledBaselineCullGraceSeconds)
+                    {
+                        if (dedup != null) dedup.TryMarkSeen(entry.Launch.FlareUid);
+                        _entries.RemoveAt(i--);
+                    }
+                }
+            }
+        }
+
+        public void Clear()
+        {
+            _entries.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Coordinates client flare color preferences (handling pre-SessionStarted joins, P2P late baselines,
+    /// self-echo races, and external config changes), debounced flushes, and ephemeral server state cleanup.
+    /// Pure C# for headless testing.
+    /// </summary>
+    public sealed class FlareSessionState
+    {
+        public const float NetworkColorDebounceSeconds = 0.45f;
+        public const float ConfigColorDebounceSeconds = 1.25f;
+        public const float ActiveFlareStateTtlSeconds = FlareBallistics.TotalDurationSeconds + 1.0f;
+
+        private float _flushNetworkAt;
+        private float _flushConfigAt;
+        private float _clearPublishedAt;
+        private bool _preSessionNetworkColorPending;
+        private bool _needsDeleteStalePublishedFlare;
+        private byte[] _deferredActiveFlarePayload;
+        private float _deferredActiveFlareAt;
+
+        public FlareColor SelectedColor { get; private set; }
+        public Guid LocalPlayerId { get; private set; }
+        public bool PreferredColorNetworkDirty { get; private set; }
+        public bool ConfigDirty { get; private set; }
+        public bool HasPublishedActiveFlare { get; private set; }
+
+        public FlareSessionState(FlareColor initialColor)
+        {
+            SelectedColor = FlarePalette.Sanitize(initialColor);
+        }
+
+        public void BeginSession(Guid localPlayerId, bool hasServerColor, FlareColor serverColor)
+        {
+            LocalPlayerId = localPlayerId;
+            HasPublishedActiveFlare = false;
+            _needsDeleteStalePublishedFlare = false;
+
+            if (localPlayerId == Guid.Empty)
+                return;
+
+            if (_preSessionNetworkColorPending)
+            {
+                // Preserve user color cycled while IsInSession was true before SessionStarted fired
+                _preSessionNetworkColorPending = false;
+                PreferredColorNetworkDirty = true;
+                _flushNetworkAt = 0f;
+                return;
+            }
+
+            PreferredColorNetworkDirty = false;
+
+            if (hasServerColor)
+            {
+                FlareColor sanitized = FlarePalette.Sanitize(serverColor);
+                if (SelectedColor != sanitized)
+                {
+                    SelectedColor = sanitized;
+                    ConfigDirty = true;
+                    _flushConfigAt = 0f;
+                }
+            }
+        }
+
+        public void EndSession()
+        {
+            LocalPlayerId = Guid.Empty;
+            PreferredColorNetworkDirty = false;
+            _preSessionNetworkColorPending = false;
+            HasPublishedActiveFlare = false;
+            _needsDeleteStalePublishedFlare = false;
+            _deferredActiveFlarePayload = null;
+        }
+
+        public bool OnRemotePreferredColor(Guid playerId, FlareColor serverColor, bool isBaseline, bool fromServerPlugin)
+        {
+            if (LocalPlayerId == Guid.Empty || playerId != LocalPlayerId)
+                return false;
+            if (!isBaseline && !fromServerPlugin)
+                return false;
+            if (PreferredColorNetworkDirty || _preSessionNetworkColorPending)
+                return false;
+
+            FlareColor sanitized = FlarePalette.Sanitize(serverColor);
+            if (SelectedColor != sanitized)
+            {
+                SelectedColor = sanitized;
+                ConfigDirty = true;
+                _flushConfigAt = 0f;
+                return true;
+            }
+            return false;
+        }
+
+        public FlareColor CycleColor(float nowUnscaled, bool inSession)
+        {
+            SelectedColor = FlarePalette.CycleNext(SelectedColor);
+            ConfigDirty = true;
+            _flushConfigAt = nowUnscaled + ConfigColorDebounceSeconds;
+
+            if (inSession)
+            {
+                if (LocalPlayerId != Guid.Empty)
+                {
+                    PreferredColorNetworkDirty = true;
+                    _preSessionNetworkColorPending = false;
+                    _flushNetworkAt = nowUnscaled + NetworkColorDebounceSeconds;
+                }
+                else
+                {
+                    _preSessionNetworkColorPending = true;
+                }
+            }
+            return SelectedColor;
+        }
+
+        public void OnExternalConfigColorChanged(FlareColor newColor, float nowUnscaled, bool inSession)
+        {
+            FlareColor sanitized = FlarePalette.Sanitize(newColor);
+            bool changed = SelectedColor != sanitized;
+            SelectedColor = sanitized;
+            ConfigDirty = false;
+
+            if (changed && inSession)
+            {
+                if (LocalPlayerId != Guid.Empty)
+                {
+                    PreferredColorNetworkDirty = true;
+                    _preSessionNetworkColorPending = false;
+                    _flushNetworkAt = nowUnscaled + NetworkColorDebounceSeconds;
+                }
+                else
+                {
+                    _preSessionNetworkColorPending = true;
+                }
+            }
+        }
+
+        public void RecordPublishedActiveFlare(float nowUnscaled)
+        {
+            HasPublishedActiveFlare = true;
+            _clearPublishedAt = nowUnscaled + ActiveFlareStateTtlSeconds;
+            _needsDeleteStalePublishedFlare = false;
+            _deferredActiveFlarePayload = null;
+        }
+
+        public void DeferActiveFlarePublish(byte[] payload, float nowUnscaled)
+        {
+            _deferredActiveFlarePayload = payload;
+            _deferredActiveFlareAt = nowUnscaled;
+            _needsDeleteStalePublishedFlare = false;
+        }
+
+        public void OnLocalBaselineActiveFlare(double ageSeconds, float nowUnscaled)
+        {
+            if (_deferredActiveFlarePayload != null || HasPublishedActiveFlare)
+                return;
+
+            if (ageSeconds < -FlarePendingQueue.BaselineMaxNegativeSkewSeconds || ageSeconds >= FlareBallistics.TotalDurationSeconds)
+            {
+                _needsDeleteStalePublishedFlare = true;
+            }
+            else
+            {
+                double rem = ActiveFlareStateTtlSeconds - Math.Max(0.0, ageSeconds);
+                HasPublishedActiveFlare = true;
+                _clearPublishedAt = nowUnscaled + (float)Math.Max(0.5, rem);
+            }
+        }
+
+        public void PollMaintenance(
+            float nowUnscaled,
+            bool inSession,
+            bool forceFlushColor,
+            out bool flushNetworkColor,
+            out bool flushConfigSave,
+            out bool clearPublishedActiveFlare,
+            out byte[] publishDeferredActiveFlare)
+        {
+            flushNetworkColor = false;
+            flushConfigSave = false;
+            clearPublishedActiveFlare = false;
+            publishDeferredActiveFlare = null;
+
+            if (!inSession)
+            {
+                _preSessionNetworkColorPending = false;
+                _deferredActiveFlarePayload = null;
+            }
+
+            if (inSession && LocalPlayerId != Guid.Empty && PreferredColorNetworkDirty &&
+                (forceFlushColor || nowUnscaled >= _flushNetworkAt))
+            {
+                PreferredColorNetworkDirty = false;
+                flushNetworkColor = true;
+            }
+
+            if (ConfigDirty && (forceFlushColor || nowUnscaled >= _flushConfigAt))
+            {
+                ConfigDirty = false;
+                flushConfigSave = true;
+            }
+
+            if (inSession && LocalPlayerId != Guid.Empty && _deferredActiveFlarePayload != null)
+            {
+                byte[] payload = _deferredActiveFlarePayload;
+                float firedAt = _deferredActiveFlareAt;
+                _deferredActiveFlarePayload = null;
+
+                if (nowUnscaled - firedAt < FlareBallistics.TotalDurationSeconds - 0.5f)
+                {
+                    publishDeferredActiveFlare = payload;
+                    RecordPublishedActiveFlare(firedAt);
+                }
+            }
+
+            if (inSession && LocalPlayerId != Guid.Empty &&
+                (_needsDeleteStalePublishedFlare || (HasPublishedActiveFlare && nowUnscaled >= _clearPublishedAt)))
+            {
+                _needsDeleteStalePublishedFlare = false;
+                HasPublishedActiveFlare = false;
+                clearPublishedActiveFlare = true;
+            }
+        }
+    }
+}

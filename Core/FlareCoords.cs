@@ -1,19 +1,42 @@
+using System;
+using System.Reflection;
 using SailwindCoop.ModBridge;
 using UnityEngine;
 
 namespace SailwindSignalFlares.Core
 {
     /// <summary>
-    /// Handles Sailwind's Floating Origin translations and local player body resolution.
-    /// Routes through CoopModBridge when SailwindCoop is installed, or calls FloatingOriginManager directly in solo play.
+    /// Handles Sailwind's Floating Origin translations, cached camera lookup, external FreeCam detection,
+    /// and local player body resolution.
     /// </summary>
     public static class FlareCoords
     {
+        private const string FreeCamGuid = "com.DogEggz.sailwind.freecameraandcollision";
         private const float MinElevationDegrees = 52f;
         private const float MaxElevationDegrees = 85f;
         private const float GazeRangeDegrees = 85f;
 
         private static PlayerEmbarkerNew _cachedEmbarker;
+        private static float _embarkerRetryAt;
+
+        private static Camera _cachedCamera;
+        private static float _cameraCacheUntil;
+        private static Camera[] _cameraScratch = new Camera[8];
+
+        private static bool _freeCamProbed;
+        private static Func<bool> _freeCamIsOnGetter;
+        private static Func<bool> _photoModeIsOpenGetter;
+
+        public static bool IsOriginReady => FloatingOriginManager.instance != null;
+
+        public static bool IsOriginShifting
+        {
+            get
+            {
+                try { return GameState.waitingForShift || FloatingOriginManager.ShiftingThisFrame; }
+                catch { return false; }
+            }
+        }
 
         public static Vector3 ToReal(Vector3 localPos)
         {
@@ -45,18 +68,31 @@ namespace SailwindSignalFlares.Core
 
         public static Camera ResolveActiveCamera()
         {
-            Camera main = Camera.main;
-            if (main != null && main.isActiveAndEnabled)
-                return main;
+            float now = Time.unscaledTime;
+            if (_cachedCamera != null && _cachedCamera.isActiveAndEnabled && _cachedCamera.targetTexture == null && now < _cameraCacheUntil)
+                return _cachedCamera;
 
-            Camera best = null;
-            Camera[] cams = Camera.allCameras;
-            for (int i = 0; i < cams.Length; i++)
+            _cameraCacheUntil = now + 0.25f;
+            Camera main = Camera.main;
+            if (main != null && main.isActiveAndEnabled && main.targetTexture == null)
             {
-                Camera c = cams[i];
-                if (c != null && c.enabled && c.targetTexture == null && (best == null || c.depth > best.depth))
+                _cachedCamera = main;
+                return main;
+            }
+
+            int count = Camera.allCamerasCount;
+            if (count > _cameraScratch.Length)
+                _cameraScratch = new Camera[count];
+
+            int filled = Camera.GetAllCameras(_cameraScratch);
+            Camera best = null;
+            for (int i = 0; i < filled; i++)
+            {
+                Camera c = _cameraScratch[i];
+                if (c != null && c.enabled && c.isActiveAndEnabled && c.targetTexture == null && (best == null || c.depth > best.depth))
                     best = c;
             }
+            _cachedCamera = best;
             return best;
         }
 
@@ -69,16 +105,41 @@ namespace SailwindSignalFlares.Core
                     return bridgeBody;
             }
 
-            if (Refs.observerMirror != null)
-                return Refs.observerMirror.transform;
-
-            if (_cachedEmbarker == null)
-                _cachedEmbarker = Object.FindObjectOfType<PlayerEmbarkerNew>();
+            if (_cachedEmbarker == null && Time.unscaledTime >= _embarkerRetryAt)
+            {
+                _embarkerRetryAt = Time.unscaledTime + 0.5f;
+                _cachedEmbarker = UnityEngine.Object.FindObjectOfType<PlayerEmbarkerNew>();
+            }
 
             if (_cachedEmbarker != null && _cachedEmbarker.playerObserver != null)
                 return _cachedEmbarker.playerObserver;
 
+            if (Refs.observerMirror != null)
+                return Refs.observerMirror.transform;
+
             return null;
+        }
+
+        public static bool IsExternalFreeCamActive()
+        {
+            EnsureFreeCamProbed();
+            if (_freeCamIsOnGetter != null)
+            {
+                try
+                {
+                    if (_freeCamIsOnGetter()) return true;
+                }
+                catch { }
+            }
+            if (_photoModeIsOpenGetter != null)
+            {
+                try
+                {
+                    if (_photoModeIsOpenGetter()) return true;
+                }
+                catch { }
+            }
+            return false;
         }
 
         public static void ComputeLaunchOriginAndDirection(Transform playerBody, out Vector3 worldOrigin, out Vector3 worldDir)
@@ -94,7 +155,12 @@ namespace SailwindSignalFlares.Core
             }
 
             Camera cam = ResolveActiveCamera();
-            Vector3 look = (!thirdPerson && cam != null) ? cam.transform.forward : playerBody.forward;
+            bool detached = thirdPerson ||
+                            IsExternalFreeCamActive() ||
+                            cam == null ||
+                            (cam.transform.position - playerBody.position).sqrMagnitude > 6.25f;
+
+            Vector3 look = !detached ? cam.transform.forward : playerBody.forward;
 
             Vector3 horiz = new Vector3(look.x, 0f, look.z);
             if (horiz.sqrMagnitude < 1e-4f)
@@ -117,7 +183,11 @@ namespace SailwindSignalFlares.Core
 
             float pitchRad = pitchDeg * Mathf.Deg2Rad;
             worldDir = (horiz * Mathf.Cos(pitchRad) + Vector3.up * Mathf.Sin(pitchRad)).normalized;
-            worldOrigin = playerBody.position + Vector3.up * 1.65f + horiz * 0.40f;
+
+            if (!detached)
+                worldOrigin = cam.transform.position + Vector3.up * 0.12f + horiz * 0.42f;
+            else
+                worldOrigin = playerBody.position + Vector3.up * 0.95f + horiz * 0.40f;
         }
 
         public static void SampleCurrentWind(out float windX, out float windZ)
@@ -136,6 +206,60 @@ namespace SailwindSignalFlares.Core
             {
                 windX = 0f;
                 windZ = 0f;
+            }
+        }
+
+        private static void EnsureFreeCamProbed()
+        {
+            if (_freeCamProbed) return;
+            _freeCamProbed = true;
+
+            try
+            {
+                if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(FreeCamGuid, out BepInEx.PluginInfo info) || info == null)
+                    return;
+
+                Assembly asm = info.Instance != null ? info.Instance.GetType().Assembly : null;
+                if (asm == null)
+                {
+                    Assembly[] loaded = AppDomain.CurrentDomain.GetAssemblies();
+                    for (int i = 0; i < loaded.Length; i++)
+                    {
+                        if (string.Equals(loaded[i].GetName().Name, "FreeCameraAndCollision", StringComparison.Ordinal))
+                        {
+                            asm = loaded[i];
+                            break;
+                        }
+                    }
+                }
+                if (asm == null) return;
+
+                Type photoType = asm.GetType("FreeCameraAndCollision.PhotoMode");
+                Type camType = asm.GetType("FreeCameraAndCollision.FreeCameraController");
+                _photoModeIsOpenGetter = BindStaticBoolGetter(photoType != null ? photoType.GetProperty("IsOpen", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) : null);
+                _freeCamIsOnGetter = BindStaticBoolGetter(camType != null ? camType.GetProperty("IsFreeCameraOn", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) : null);
+            }
+            catch
+            {
+            }
+        }
+
+        private static Func<bool> BindStaticBoolGetter(PropertyInfo prop)
+        {
+            if (prop == null || prop.PropertyType != typeof(bool))
+                return null;
+
+            MethodInfo getter = prop.GetGetMethod(true);
+            if (getter == null || !getter.IsStatic)
+                return null;
+
+            try
+            {
+                return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter, throwOnBindFailure: false);
+            }
+            catch
+            {
+                return null;
             }
         }
     }

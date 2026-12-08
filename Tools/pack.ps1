@@ -7,7 +7,44 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Write-PosixZip([string]$sourceDir, [string]$zipPath) {
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+
+    $fullSource = [System.IO.Path]::GetFullPath($sourceDir).TrimEnd('\', '/')
+    $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $files = [System.IO.Directory]::GetFiles($fullSource, '*', [System.IO.SearchOption]::AllDirectories)
+        [System.Array]::Sort($files, [System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($file in $files) {
+            $rel = $file.Substring($fullSource.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive,
+                $file,
+                $rel,
+                [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+
+    $verify = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        foreach ($entry in $verify.Entries) {
+            if ($entry.FullName.Contains('\')) {
+                throw "ZIP archive $zipPath contains non-POSIX backslash entry: $($entry.FullName)"
+            }
+        }
+    }
+    finally {
+        $verify.Dispose()
+    }
+}
 
 $repo = Split-Path -Parent $PSScriptRoot
 $dist = if ($OutputDirectory) { [System.IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $repo 'dist' }
@@ -22,6 +59,9 @@ $manifestPath = Join-Path $repo 'manifest.json'
 $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 if ($manifest.version_number -ne $version) {
     throw "manifest.json version_number ($($manifest.version_number)) does not match SignalFlaresPlugin.ModVersion ($version)"
+}
+if ($manifest.description.Length -gt 250) {
+    throw "manifest.json description exceeds 250 characters ($($manifest.description.Length))"
 }
 
 $iconPath = Join-Path $repo 'icon.png'
@@ -50,20 +90,19 @@ if (-not (Test-Path -LiteralPath $dllPath)) {
 
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-# 1. Thunderstore package
+# 1. Thunderstore package (flat root layout matching SailwindCoop / standard Sailwind mod manager packages)
 $tsStage = Join-Path $dist 'stage\thunderstore'
 if (Test-Path -LiteralPath $tsStage) { Remove-Item -LiteralPath $tsStage -Recurse -Force }
-$tsPlugins = Join-Path $tsStage 'plugins\SailwindSignalFlares'
-New-Item -ItemType Directory -Force $tsPlugins | Out-Null
-Copy-Item -LiteralPath $dllPath -Destination $tsPlugins
+New-Item -ItemType Directory -Force $tsStage | Out-Null
+Copy-Item -LiteralPath $dllPath -Destination $tsStage
 Copy-Item -LiteralPath $iconPath -Destination $tsStage
 Copy-Item -LiteralPath $manifestPath -Destination $tsStage
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $tsStage
 Copy-Item -LiteralPath (Join-Path $repo 'CHANGELOG.md') -Destination $tsStage
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $tsStage
 
 $tsZip = Join-Path $dist "SignalFlares-$version-thunderstore.zip"
-if (Test-Path -LiteralPath $tsZip) { Remove-Item -LiteralPath $tsZip -Force }
-[System.IO.Compression.ZipFile]::CreateFromDirectory($tsStage, $tsZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+Write-PosixZip $tsStage $tsZip
 
 # 2. Manual BepInEx install bundle
 $ghStage = Join-Path $dist 'stage\manual'
@@ -76,8 +115,7 @@ Copy-Item -LiteralPath (Join-Path $repo 'CHANGELOG.md') -Destination $ghStage
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $ghStage
 
 $ghZip = Join-Path $dist "SignalFlares-$version.zip"
-if (Test-Path -LiteralPath $ghZip) { Remove-Item -LiteralPath $ghZip -Force }
-[System.IO.Compression.ZipFile]::CreateFromDirectory($ghStage, $ghZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+Write-PosixZip $ghStage $ghZip
 
 Write-Host "Packaged archives:"
 Write-Host "  Thunderstore: $tsZip"

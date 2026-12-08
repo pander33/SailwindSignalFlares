@@ -50,8 +50,12 @@ namespace SailwindSignalFlares.Core
         public const int LaunchPayloadBytes = 49;
         public const int PreferredColorBytes = 2;
         public const float MaxCoordinateMagnitude = 1e7f;
+        public const float MinOriginY = -200f;
+        public const float MaxOriginY = 4000f;
         public const float MaxWindComponent = 45f;
         public const float MinLaunchDirY = 0.35f;
+        public const float MinDecodedDirY = 0.34f;
+        public const ushort NoBoatIndex = ushort.MaxValue;
 
         private const byte FlagFromBoat = 1;
 
@@ -67,7 +71,7 @@ namespace SailwindSignalFlares.Core
         public static bool TryDecodePreferredColor(byte[] raw, out FlareColor color)
         {
             color = FlareColor.DistressRed;
-            if (raw == null || raw.Length < PreferredColorBytes)
+            if (raw == null || raw.Length != PreferredColorBytes)
                 return false;
             if (raw[0] != PayloadFormatVersion || !FlarePalette.IsValid(raw[1]))
                 return false;
@@ -76,38 +80,53 @@ namespace SailwindSignalFlares.Core
             return true;
         }
 
+        public static FlareLaunchData SanitizeLaunch(in FlareLaunchData data)
+        {
+            bool fromBoat = data.FromBoat && data.BoatIndex != NoBoatIndex;
+            ushort boatIndex = fromBoat ? data.BoatIndex : NoBoatIndex;
+
+            return new FlareLaunchData
+            {
+                FlareUid = data.FlareUid,
+                Color = FlarePalette.Sanitize(data.Color),
+                FromBoat = fromBoat,
+                BoatIndex = boatIndex,
+                FiredAtUtcMs = data.FiredAtUtcMs > 0L ? data.FiredAtUtcMs : 0L,
+                OriginReal = new FlareVec3(
+                    SanitizeRange(data.OriginReal.X, -MaxCoordinateMagnitude, MaxCoordinateMagnitude),
+                    SanitizeRange(data.OriginReal.Y, MinOriginY, MaxOriginY),
+                    SanitizeRange(data.OriginReal.Z, -MaxCoordinateMagnitude, MaxCoordinateMagnitude)),
+                Direction = NormalizeDirectionForLaunch(data.Direction),
+                WindX = ClampFinite(data.WindX, -MaxWindComponent, MaxWindComponent),
+                WindZ = ClampFinite(data.WindZ, -MaxWindComponent, MaxWindComponent),
+            };
+        }
+
         public static byte[] EncodeLaunch(in FlareLaunchData data)
         {
             if (data.FlareUid == 0u)
                 throw new ArgumentOutOfRangeException("FlareUid", "FlareUid must be non-zero.");
 
-            FlareColor safeColor = FlarePalette.Sanitize(data.Color);
-            FlareVec3 safeDir = NormalizeDirectionForLaunch(data.Direction);
-            float safeOriginX = SanitizeCoord(data.OriginReal.X);
-            float safeOriginY = SanitizeCoord(data.OriginReal.Y);
-            float safeOriginZ = SanitizeCoord(data.OriginReal.Z);
-            float safeWindX = ClampFinite(data.WindX, -MaxWindComponent, MaxWindComponent);
-            float safeWindZ = ClampFinite(data.WindZ, -MaxWindComponent, MaxWindComponent);
-            long safeTimestamp = data.FiredAtUtcMs > 0L ? data.FiredAtUtcMs : 0L;
+            FlareLaunchData safe = SanitizeLaunch(data);
 
             byte[] buffer = new byte[LaunchPayloadBytes];
             using (var ms = new MemoryStream(buffer, writable: true))
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: false))
             {
                 bw.Write(PayloadFormatVersion);
-                bw.Write(data.FlareUid);
-                bw.Write((byte)safeColor);
-                bw.Write(data.FromBoat ? FlagFromBoat : (byte)0);
-                bw.Write(data.BoatIndex);
-                bw.Write(safeTimestamp);
-                bw.Write(safeOriginX);
-                bw.Write(safeOriginY);
-                bw.Write(safeOriginZ);
-                bw.Write(safeDir.X);
-                bw.Write(safeDir.Y);
-                bw.Write(safeDir.Z);
-                bw.Write(safeWindX);
-                bw.Write(safeWindZ);
+                bw.Write(safe.FlareUid);
+                bw.Write((byte)safe.Color);
+                bw.Write(safe.FromBoat ? FlagFromBoat : (byte)0);
+                bw.Write(safe.BoatIndex);
+                bw.Write(safe.FiredAtUtcMs);
+                bw.Write(safe.OriginReal.X);
+                bw.Write(safe.OriginReal.Y);
+                bw.Write(safe.OriginReal.Z);
+                bw.Write(safe.Direction.X);
+                bw.Write(safe.Direction.Y);
+                bw.Write(safe.Direction.Z);
+                bw.Write(safe.WindX);
+                bw.Write(safe.WindZ);
             }
             return buffer;
         }
@@ -141,29 +160,40 @@ namespace SailwindSignalFlares.Core
                     float wx = br.ReadSingle();
                     float wz = br.ReadSingle();
 
-                    if (flareUid == 0u || !FlarePalette.IsValid(rawColor) || firedAt < 0L)
+                    if (flareUid == 0u || !FlarePalette.IsValid(rawColor) || (flags & ~FlagFromBoat) != 0 || firedAt < 0L)
                         return false;
 
-                    if (!IsValidCoord(ox) || !IsValidCoord(oy) || !IsValidCoord(oz))
+                    bool fromBoat = (flags & FlagFromBoat) != 0;
+                    if ((fromBoat && boatIndex == NoBoatIndex) || (!fromBoat && boatIndex != NoBoatIndex))
+                        return false;
+
+                    if (!IsValidHorizCoord(ox) || !IsValidOriginY(oy) || !IsValidHorizCoord(oz))
                         return false;
 
                     if (!IsFinite(dx) || !IsFinite(dy) || !IsFinite(dz) || !IsFinite(wx) || !IsFinite(wz))
                         return false;
 
-                    float dirLenSq = dx * dx + dy * dy + dz * dz;
-                    if (dirLenSq < 0.25f || dirLenSq > 4.0f || dy < 0.2f)
+                    double dirLenSq = (double)dx * dx + (double)dy * dy + (double)dz * dz;
+                    if (double.IsNaN(dirLenSq) || double.IsInfinity(dirLenSq) || dirLenSq < 0.25 || dirLenSq > 4.0)
                         return false;
 
-                    float invLen = 1.0f / (float)Math.Sqrt(dirLenSq);
+                    double invLen = 1.0 / Math.Sqrt(dirLenSq);
+                    float nx = (float)(dx * invLen);
+                    float ny = (float)(dy * invLen);
+                    float nz = (float)(dz * invLen);
+
+                    if (!IsFinite(nx) || !IsFinite(ny) || !IsFinite(nz) || ny < MinDecodedDirY)
+                        return false;
+
                     data = new FlareLaunchData
                     {
                         FlareUid = flareUid,
                         Color = (FlareColor)rawColor,
-                        FromBoat = (flags & FlagFromBoat) != 0,
+                        FromBoat = fromBoat,
                         BoatIndex = boatIndex,
                         FiredAtUtcMs = firedAt,
                         OriginReal = new FlareVec3(ox, oy, oz),
-                        Direction = new FlareVec3(dx * invLen, dy * invLen, dz * invLen),
+                        Direction = new FlareVec3(nx, ny, nz),
                         WindX = ClampFinite(wx, -MaxWindComponent, MaxWindComponent),
                         WindZ = ClampFinite(wz, -MaxWindComponent, MaxWindComponent),
                     };
@@ -182,37 +212,36 @@ namespace SailwindSignalFlares.Core
             if (!IsFinite(dir.X) || !IsFinite(dir.Y) || !IsFinite(dir.Z))
                 return new FlareVec3(0f, 1f, 0f);
 
-            float lenSq = dir.SqrMagnitude;
-            if (lenSq < 1e-6f)
+            double lenSq = (double)dir.X * dir.X + (double)dir.Y * dir.Y + (double)dir.Z * dir.Z;
+            if (lenSq < 1e-6 || double.IsNaN(lenSq) || double.IsInfinity(lenSq))
                 return new FlareVec3(0f, 1f, 0f);
 
-            float invLen = 1.0f / (float)Math.Sqrt(lenSq);
-            float nx = dir.X * invLen;
-            float ny = dir.Y * invLen;
-            float nz = dir.Z * invLen;
+            double invLen = 1.0 / Math.Sqrt(lenSq);
+            double nx = dir.X * invLen;
+            double ny = dir.Y * invLen;
+            double nz = dir.Z * invLen;
 
             if (ny < MinLaunchDirY)
             {
-                float horizLenSq = nx * nx + nz * nz;
-                float targetHoriz = (float)Math.Sqrt(1.0 - MinLaunchDirY * MinLaunchDirY);
-                if (horizLenSq < 1e-6f)
+                double horizLenSq = nx * nx + nz * nz;
+                double targetHoriz = Math.Sqrt(1.0 - (double)MinLaunchDirY * MinLaunchDirY);
+                if (horizLenSq < 1e-6)
                     return new FlareVec3(0f, 1f, 0f);
-                float horizScale = targetHoriz / (float)Math.Sqrt(horizLenSq);
+                double horizScale = targetHoriz / Math.Sqrt(horizLenSq);
                 nx *= horizScale;
                 ny = MinLaunchDirY;
                 nz *= horizScale;
             }
-            return new FlareVec3(nx, ny, nz);
+            return new FlareVec3((float)nx, (float)ny, (float)nz);
         }
 
         private static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
 
-        private static bool IsValidCoord(float v) => IsFinite(v) && Math.Abs(v) <= MaxCoordinateMagnitude;
+        private static bool IsValidHorizCoord(float v) => IsFinite(v) && Math.Abs(v) <= MaxCoordinateMagnitude;
 
-        private static float SanitizeCoord(float v)
-        {
-            return IsFinite(v) ? ClampFinite(v, -MaxCoordinateMagnitude, MaxCoordinateMagnitude) : 0f;
-        }
+        private static bool IsValidOriginY(float v) => IsFinite(v) && v >= MinOriginY && v <= MaxOriginY;
+
+        private static float SanitizeRange(float v, float min, float max) => ClampFinite(v, min, max);
 
         private static float ClampFinite(float v, float min, float max)
         {
@@ -234,6 +263,11 @@ namespace SailwindSignalFlares.Core
         public FlareDeduplicator(int capacity = DefaultCapacity)
         {
             _capacity = capacity > 0 ? capacity : DefaultCapacity;
+        }
+
+        public bool Contains(uint flareUid)
+        {
+            return flareUid != 0u && _seen.Contains(flareUid);
         }
 
         public bool TryMarkSeen(uint flareUid)
