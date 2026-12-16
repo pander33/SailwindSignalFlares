@@ -1,48 +1,163 @@
-# Signal Flares for Sailwind
+<p align="center">
+  <img src="icon.png" alt="Signal Flares for Sailwind" width="112" />
+</p>
 
-Carry a box of eight signals, share it with your crew, and send a coloured light above the water. Each signal is a single-use inventory item. The box and its remaining supply stay in your save.
+<h1 align="center">🚨 Signal Flares for Sailwind</h1>
 
-## Buy and use a box
+<p align="center">
+  <strong>Stock your ship with boxed parachute signal flares — light up the night sky, mark your position, or call for help across the sea.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/pander33/SailwindSignalFlares/releases/latest"><img src="https://img.shields.io/github/v/release/pander33/SailwindSignalFlares?label=version&color=blue" alt="Version" /></a>
+  <a href="https://store.steampowered.com/app/1764530/"><img src="https://img.shields.io/badge/game-Sailwind-1b2838?logo=steam&logoColor=white" alt="Sailwind" /></a>
+  <a href="https://github.com/BepInEx/BepInEx/releases"><img src="https://img.shields.io/badge/BepInEx-5.x-orange" alt="BepInEx 5.x" /></a>
+  <a href="https://github.com/pander33/SailwindCoop"><img src="https://img.shields.io/badge/play-solo%20%2F%20co--op-2ea44f" alt="Solo and Co-op" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
+</p>
+
+---
+
+**Signal Flares** adds physical boxes of parachute flares to Sailwind's capital equipment shops. Keep a box stowed on deck, clip a single flare to your belt for emergencies, and send a bright coloured light drifting high above the waves — solo or with other crews in **SailwindCoop**.
+
+---
+
+## ✨ Features
+
+- 🎨 **Four Signal Colours** — Choose **Distress Red**, **Rendezvous Green**, **Illumination White**, or **Warning Amber** depending on the message you want to send.
+- 📦 **Physical Boxes of Eight** — Buy colour-coded boxes at capital equipment stalls, store them on deck, and share the supply with your crew.
+- 🪢 **Belt-Ready Singles** — Pull a single flare out of a box and carry it on your belt so it's always within reach during a storm or night approach.
+- 🪂 **Parachute Drift & Deck Lighting** — Launched flares climb high into the sky, pop a parachute, illuminate nearby decks and waves, and drift naturally with the wind before quenching at sea level.
+- 💾 **Saved With Your World** — Boxes, remaining counts, and individual flares persist in your save file.
+- ⛵ **Solo & Co-op Ready** — Works in single-player with BepInEx alone, and syncs purchases, boxes, and sky-high launches across crews in **SailwindCoop**.
+
+---
+
+## ⚡ Quick Start
+
+Already installed? Here's how to fire your first flare:
 
 1. Visit the **equipment merchant near the fishing hooks** in **Gold Rock City**, **Dragon Cliffs**, or **Fort Aestrin** during shop hours.
-2. Choose a box: **red** for distress, **green** for rendezvous, **white** for illumination, or **amber** for warnings. Each box contains eight of the same colour. Buy it like any other shop item. Multiplayer price: **80 local currency units**. Solo uses the shop's price.
-3. Put the purchased box on deck or on the ground. With an **empty hand**, look at it and press **Activate** (secondary action) to take one. The count on the box drops by one. You can carry the individual signal on your belt.
-4. Hold the individual signal and press **Activate** or **K**. The signal disappears from your hand and the light drifts with the wind. Other crews can see the effect in multiplayer.
+2. Buy a box of flares in the colour you want and set it down on deck or on the ground.
+3. With an **empty hand**, look at the box and press **Activate** (secondary action) to take out a single flare.
+4. Hold the flare and press **Activate** or <kbd>K</kbd> to launch it into the sky.
 
-You cannot take from unpaid stock, refill an empty box by reloading, or resell these items. **K** no longer creates a free signal. The colour comes from the item, not the old **J** / **Shift+K** selector.
+---
 
-## Install
+## 📦 Installation
 
-Back up your world first. Close the game, install **BepInEx 5.x x64**, then put a single copy of `SailwindSignalFlares.dll` in `BepInEx/plugins/SailwindSignalFlares/`. Remove older copies before starting Sailwind. **Solo play does not require SailwindCoop.** Keep the mod installed when loading a save that contains its items.
+> **Requirements:** [BepInEx 5 (Windows x64)](https://github.com/BepInEx/BepInEx/releases) is required. [SailwindCoop](https://github.com/pander33/SailwindCoop) is **not** required for solo play.
 
-**Playing together:** everyone, including a Classic host, needs Signal Flares **1.1.0** and a matching SailwindCoop build with the **consumables API**. Unlike 1.0, this is a required world mod. The protocol number alone does not guarantee support. On a dedicated server, update the server build too. Do not put the Unity plugin in the headless server's plugin directory.
+> 💡 **Back up your save first.** Because flare boxes and singles are saved in your world, keep this mod installed whenever you load a save that contains them.
 
-### Dedicated server owners
+1. **Close Sailwind.**
+2. Download `SignalFlares-<version>.zip` from [GitHub Releases](https://github.com/pander33/SailwindSignalFlares/releases/latest) (or install via a Thunderstore mod manager).
+   - *Skip **Source code** — that's not for players.*
+3. In Steam, right-click **Sailwind** → **Manage** → **Browse local files**.
+4. Extract the ZIP into your Sailwind folder (next to `Sailwind.exe`), merging folders when asked.
+   - *Updating? Replace the old DLL rather than keeping two copies.*
+5. Make sure this file exists, then launch Sailwind:
+   ```text
+   Sailwind/BepInEx/plugins/SailwindSignalFlares/SailwindSignalFlares.dll
+   ```
 
-- For an existing pinned world, stop the server. Back up the entire world directory, configuration and plugins. Upgrade all binaries together. If using a mod-sharing catalog or required version list, update the entry to 1.1.0.
-- Set `"AddSignalFlaresConsumablesToWorld": true` in the active `server.config.json`, restart, and keep it enabled through the first successful join and save. On a fresh world, enable this flag to require the mod from the first join.
-- Removing the flag does **not** remove the saved requirement. To roll back, restore the complete backup and matching binaries together.
+### 👥 Playing With Friends (SailwindCoop)
 
-### If an action doesn't work
+- **Solo:** Works out of the box with BepInEx 5 alone.
+- **Multiplayer (P2P or Dedicated Server):** Because v1.1.0 adds new saved items, **everyone in the session** (host and guests) must have **Signal Flares 1.1.0** and a matching **SailwindCoop** build with consumables support.
+- **Dedicated Servers:** Update the server build as well, and see the dedicated server setup section below. *(Do **not** put `SailwindSignalFlares.dll` in the headless server's plugin folder.)*
 
-- **No boxes:** check the named stall during opening hours. Stock takes about two minutes to return after a purchase. Check the BepInEx log for a prefab ID conflict if the stalls never appear.
-- **No signal:** take one from a paid box, equip that individual item and wait for the cooldown. Pressing **K** with an empty hand or a box won't work.
-- **Waiting for confirmation:** the host or server must approve purchases, withdrawals and use. If asked to reconnect, reconnect and check your hand, the box count and your balance before trying again. An unconfirmed request isn't automatically repeated.
+---
 
-## Settings
+## 🔥 How to Buy & Use Flares
 
-Edit `BepInEx/config/com.pander33.sailwind.signalflares.cfg` after the first launch.
+### 🏪 Where to Buy
+
+Signal flare racks are stocked at the **equipment merchant near the fishing hooks** in the three capitals during normal shop hours:
+
+- **Gold Rock City**
+- **Dragon Cliffs**
+- **Fort Aestrin**
+
+Each box holds **8 single-use flares** of one colour. In multiplayer, a box costs **80** local currency units; in solo play, it uses the shop's local price. Bought stock takes about **2 minutes** to restock.
+
+### 🎨 Flare Colours
+
+| Colour | Typical Use |
+| --- | --- |
+| 🔴 **Distress Red** | Call for help, mark an emergency, or signal a ship in trouble. |
+| 🟢 **Rendezvous Green** | Mark your position for friendly ships or confirm an all-clear. |
+| ⚪ **Illumination White** | Cast a wider, brighter light over decks, harbors, and dark seas. |
+| 🟠 **Warning Amber** | Warn nearby crews of hazards, shoals, or approaching storms. |
+
+### 🧭 Rules & Tips
+
+- **Carry on your belt:** Individual flares fit on your belt, so you can keep one ready while leaving the rest of the box safely below deck.
+- **No unpaid takeaways or reselling:** You can only pull flares from a **purchased** box. Empty boxes cannot be refilled by reloading, and flare boxes/singles cannot be sold back to shops.
+- **Upgrading from v1.0?** Pressing <kbd>K</kbd> no longer creates a free flare, and the old <kbd>J</kbd> / <kbd>Shift</kbd>+<kbd>K</kbd> colour-cycling keys have been removed — each flare's colour comes from the box you bought.
+
+---
+
+## 🎮 Controls
+
+| Action | Key / Input |
+| --- | --- |
+| 📦 Take one flare from a placed box | Look at a purchased box with an **empty hand** and press **Activate** (secondary action) |
+| 🚨 Launch a held flare | Hold a single flare and press **Activate** or <kbd>K</kbd> |
+
+---
+
+## 🛠️ Troubleshooting
+
+- **I can't find any flare boxes in the shop**
+  Check the **equipment merchant near the fishing hooks** in **Gold Rock City**, **Dragon Cliffs**, or **Fort Aestrin** during daytime shop hours. After buying a box, wait about **2 minutes** for it to restock. If the rack never appears, check `BepInEx/LogOutput.log` for `[SignalFlares] Initialized` or any startup warnings.
+- **Pressing <kbd>K</kbd> does nothing**
+  Make sure you have taken a **single flare** out of a purchased box, are holding that flare in your hand, and aren't in a menu or on cooldown. Pressing <kbd>K</kbd> with an empty hand or while holding a box will not fire a flare.
+- **My purchase or flare launch didn't go through in multiplayer**
+  In co-op, the host or server confirms purchases, withdrawals, and launches before updating your inventory. If your connection hiccups and you're asked to reconnect, check your hand, the box count, and your coin balance before trying again — unconfirmed actions aren't automatically retried.
+- **Friends can't join or can't see my flares**
+  Make sure everyone (host, guests, and dedicated server if used) is running **Signal Flares 1.1.0** and a matching **SailwindCoop** build with consumables support.
+
+Found a bug? Report it on [GitHub Issues](https://github.com/pander33/SailwindSignalFlares/issues) with your Sailwind version, mod version, and `BepInEx/LogOutput.log`.
+
+---
+
+## ⚙️ Advanced & Server Setup
+
+<details>
+<summary><strong>🔧 Client Settings (keybind, cooldown, brightness, volume)</strong></summary>
+
+After launching Sailwind once with the mod installed, close the game and edit:
+
+```text
+BepInEx/config/com.pander33.sailwind.signalflares.cfg
+```
 
 | Setting | Default | What it changes |
-|---|---|---|
-| Controls / FireFlareKey | K | Shortcut for a held signal; use None to disable the shortcut |
-| General / CooldownSeconds | 1.5 | Minimum interval between uses |
-| Visuals / LightIntensityMultiplier | 1.0 | Light cast on decks and waves |
-| Audio / FlareVolume | 0.85 | Effect volume |
+| --- | --- | --- |
+| `Controls / FireFlareKey` | `K` | Shortcut for launching a held flare (`None` disables the shortcut) |
+| `General / CooldownSeconds` | `1.5` | Minimum delay in seconds between firing flares (`0.5`–`30`) |
+| `Visuals / LightIntensityMultiplier` | `1.0` | Brightness of the light cast on decks and waves (`0.1`–`3.0`) |
+| `Audio / FlareVolume` | `0.85` | Volume of flare launch, pop, and burn sounds (`0.0`–`1.0`) |
 
-## Build and verify
+Save the file and restart Sailwind.
 
-Set `SAILWIND_DIR` to your Sailwind installation and `SAILWINDCOOP_DLL` to the updated client DLL for the bridge tests. The plugin itself has no compile-time reference to SailwindCoop.
+</details>
+
+<details>
+<summary><strong>🖥️ Dedicated Server Owners</strong></summary>
+
+- **Existing worlds:** Stop the server and back up the entire world directory, configuration, and plugins before upgrading. Upgrade the server and all clients together. If you use a mod-sharing catalog or required version list, update Signal Flares to `1.1.0`.
+- **Enable consumables on the world:** Set `"AddSignalFlaresConsumablesToWorld": true` in your active `server.config.json`, restart the server, and keep it enabled through the first successful join and save. On a fresh world, enable this flag before the first join to require the mod from the start.
+- **No Unity DLL on the server:** Do **not** place `SailwindSignalFlares.dll` in the headless server's plugin folder.
+- **Rollback:** Removing the config flag does **not** remove the saved world requirement. To roll back, restore the complete world backup and matching binaries together.
+
+</details>
+
+<details>
+<summary><strong>🛠️ Building from Source & Technical Notes</strong></summary>
+
+Set `SAILWIND_DIR` to your Sailwind installation (and `SAILWINDCOOP_DLL` to a matching SailwindCoop client DLL for bridge tests). The plugin itself has no compile-time reference to SailwindCoop.
 
 ```powershell
 dotnet build SailwindSignalFlares.csproj -c Release -p:DeployToGame=false
@@ -50,12 +165,14 @@ dotnet run --project Tools\FlareSmoke\FlareSmoke.csproj -c Release
 pwsh -NoProfile -File Tools\pack.ps1
 ```
 
-[FlareStock](Core/FlareStock.cs) defines fixed prefab IDs 24560–24563 (boxes) and 24564–24567 (singles) in red, green, white, amber order. The catalog uses schema 2 and config fingerprint `0x53460208`. [The soft bridge](ModBridge/Consumables.cs) binds the SailwindCoop extensions at runtime. [Transactions](FlareTransactions.cs) reconcile granted network IDs before displaying a result. The launch payload is a separate visual event, never an item grant.
+- [Core/FlareStock.cs](Core/FlareStock.cs) defines fixed prefab IDs `24560–24563` (boxes) and `24564–24567` (singles) in red, green, white, amber order (schema `2`, config fingerprint `0x53460208`).
+- [ModBridge/Consumables.cs](ModBridge/Consumables.cs) binds the SailwindCoop consumables extensions at runtime without a hard assembly dependency.
+- [FlareTransactions.cs](FlareTransactions.cs) reconciles granted network IDs before displaying a result; the launch payload is a separate visual event, never an item grant.
 
-The headless checks do not run Unity. Before a release, check the following on disposable test worlds:
+</details>
 
-- Solo: inspect all three stalls and four colours, price, opening hours and restock. Buy a box, take one, save and reload at 7 and 0, and test belt storage and use.
-- Classic and dedicated: have two players try the same offer and the last item in the same box. Confirm a single debit or withdrawal and matching inventories. Test use with both controls in one frame, a missing balance, a reconnect during a request, a late join and a server restart.
-- Verify that an incompatible client cannot enter a pinned world. Check the opt-in migration and rollback on a copy, never the only save.
+---
 
-[Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+<p align="center">
+  <a href="CHANGELOG.md">Changelog</a> · Released under the <a href="LICENSE">MIT License</a>.
+</p>
