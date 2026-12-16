@@ -46,9 +46,9 @@ namespace FlareSmoke
             var bridge = new CoopModBridge(
                 modGuid: "com.pander33.sailwind.signalflares",
                 displayName: "Signal Flares",
-                modVersion: "1.0.0",
+                modVersion: "1.1.0",
                 schemaVersion: FlareProtocol.SchemaVersion,
-                requirementPolicy: CoopModBridge.PolicyClientOptional);
+                requirementPolicy: CoopModBridge.PolicyWorldCritical, configFingerprint: FlareStock.Fingerprint);
 
             if (!bridge.SimulatesBoat(0))
                 throw new Exception("Solo SimulatesBoat must return true");
@@ -113,6 +113,9 @@ namespace FlareSmoke
             _gameDir = ResolveGameDir();
             RegisterAssemblyResolver();
 
+            RunTest("Consumable boxes: 4 colours, 8 units, owned/held, invalid states", TestFlareStock);
+            RunTest("Order receipts, reconnects and regional shelf keys", TestOrders);
+            RunTest("Native game purchase, inventory and shop hook signatures", TestNativeHooks);
             RunTest("FlarePalette cycling & validation", TestPalette);
             RunTest("FlareProtocol launch round-trips, SanitizeLaunch & strict decoding", TestProtocolLaunchRoundTrips);
             RunTest("FlareProtocol preferred color exact-length round-trip", TestPreferredColorRoundTrip);
@@ -121,7 +124,9 @@ namespace FlareSmoke
             RunTest("FlarePendingQueue deferral, NTP skew & teleport grace window", TestPendingQueue);
             RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
             RunTest("CoopModBridge Solo/Offline fallback (isolated child AppDomain)", TestSoloBridgeChildDomain);
-            RunTest("CoopModBridge binds to SailwindCoop.dll, registers ClientOptional & syncs state/packets", TestLiveCoopBridgeBinding);
+            RunTest("CoopModBridge binds to SailwindCoop.dll, registers WorldCritical & syncs state/packets", TestLiveCoopBridgeBinding);
+
+            RunTest("Optional consumables bridge: exact delegate bindings and refused empty catalog", TestConsumableBridge);
 
             Console.WriteLine();
             Console.WriteLine("FlareSmoke summary: " + _passed + " passed, " + _failed + " failed.");
@@ -147,6 +152,55 @@ namespace FlareSmoke
         {
             if (!cond)
                 throw new Exception(message);
+        }
+
+        private static void TestFlareStock()
+        {
+            for (int n = 0; n < 4; n++)
+            {
+                int box = FlareStock.FirstBox + n;
+                int single = FlareStock.FirstSingle + n;
+                Assert(FlareStock.ColorOf(box) == (FlareColor)n && FlareStock.ColorOf(single) == (FlareColor)n, "SKU colour");
+                int stock = FlareStock.Capacity;
+                for (int i = 0; i < 8; i++)
+                {
+                    Assert(FlareStock.TryTake(box, stock, true, true, out int next, out int granted), "take");
+                    Assert(next == stock - 1 && granted == single, "amount or granted SKU");
+                    Assert(FlareStock.CanUse(granted, 1, true, true), "held single");
+                    stock = next;
+                }
+                Assert(!FlareStock.TryTake(box, stock, true, true, out _, out _), "ninth signal");
+                Assert(!FlareStock.TryTake(box, 8, false, true, out _, out _), "unpaid box");
+                Assert(!FlareStock.TryTake(box, 8, true, false, out _, out _), "busy hand");
+                Assert(!FlareStock.CanUse(single, 1, true, false) && !FlareStock.CanUse(single, 1, false, true) &&
+                    !FlareStock.CanUse(box, 1, true, true) && !FlareStock.CanUse(single, 0, true, true), "invalid use");
+            }
+            foreach (float amount in new[] { -1f, 0f, .5f, 2.5f, 9f, float.NaN, float.PositiveInfinity })
+                Assert(!FlareStock.TryTake(FlareStock.FirstBox, amount, true, true, out _, out _), "invalid remainder");
+            Assert(!FlareStock.TryTake(24559, 8, true, true, out _, out _) &&
+                   !FlareStock.CanUse(24568, 1, true, true), "invalid prefabs");
+        }
+
+        private static void TestOrders()
+        {
+            var gate = new FlareOperationGate();
+            Assert(gate.Begin(out string a) && Guid.TryParse(a, out _), "first order");
+            Assert(!gate.Begin(out _) && !gate.Complete("stale"), "cancelled other order");
+            Assert(gate.Complete(a) && !gate.Complete(a), "reply duplication");
+            gate.Begin(out string lost);
+            gate.Reset();
+            Assert(gate.Begin(out string current) && !gate.Complete(lost) && gate.Complete(current), "old session");
+            var culture = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("ru-RU");
+                Assert(FlareStock.OfferKey(9, 24561, 1.25f, 2.5f, -3f) == "9:1:1.25:2.5:-3", "locale-independent shelf");
+                Assert(FlareStock.OfferKey(0, 24560, 0, 0, 0) != null && FlareStock.OfferKey(15, 24563, 0, 0, 0) != null,
+                    "capital IDs");
+                Assert(FlareStock.OfferKey(8, 24560, 0, 0, 0) == null && FlareStock.OfferKey(0, 24564, 0, 0, 0) == null &&
+                    FlareStock.OfferKey(0, 24560, float.NaN, 0, 0) == null, "invalid shop");
+            }
+            finally { System.Threading.Thread.CurrentThread.CurrentCulture = culture; }
         }
 
         private static void TestPalette()
@@ -562,20 +616,20 @@ namespace FlareSmoke
         {
             string coopDll = ResolveCoopPluginPath();
             Assert(!string.IsNullOrEmpty(coopDll) && File.Exists(coopDll),
-                "SailwindCoop.dll (Protocol 134+) not found (set SAILWINDCOOP_DLL or build bin\\Full\\SailwindCoop.dll).");
+                "SailwindCoop.dll with consumable support not found (set SAILWINDCOOP_DLL or build bin\\Full\\SailwindCoop.dll).");
 
             _coopPluginPath = coopDll;
             Assembly coopAsm = Assembly.LoadFrom(coopDll);
 
             Assert(CoopModBridge.IsCoopLoaded, "Expected CoopModBridge.IsCoopLoaded == true after loading " + coopDll);
-            Assert(CoopModBridge.BridgeApiVersion == 1, "Expected BridgeApiVersion == 1, got " + CoopModBridge.BridgeApiVersion);
+            Assert(CoopModBridge.BridgeApiVersion >= 3, "Expected BridgeApiVersion >= 3, got " + CoopModBridge.BridgeApiVersion);
 
             var bridge = new CoopModBridge(
                 modGuid: "com.pander33.sailwind.signalflares",
                 displayName: "Signal Flares",
-                modVersion: "1.0.0",
+                modVersion: "1.1.0",
                 schemaVersion: FlareProtocol.SchemaVersion,
-                requirementPolicy: CoopModBridge.PolicyClientOptional);
+                requirementPolicy: CoopModBridge.PolicyWorldCritical, configFingerprint: FlareStock.Fingerprint);
 
             Assert(bridge.ModId != 0u, "Expected non-zero CRC32 ModId from SailwindCoop");
 
@@ -602,7 +656,7 @@ namespace FlareSmoke
             object spec = specField != null ? specField.GetValue(handle) : null;
             Assert(spec != null, "Expected ModRegistrationSpec on handle");
             object req = spec.GetType().GetProperty("Requirement")?.GetValue(spec, null);
-            Assert(string.Equals(req?.ToString(), "ClientOptional", StringComparison.Ordinal), "Expected ClientOptional policy, got " + req);
+            Assert(string.Equals(req?.ToString(), "WorldCritical", StringComparison.Ordinal), "Expected WorldCritical policy, got " + req);
 
             // Bound SetState -> TryGetState -> delete -> packet loopback via ModApiRuntime.Tick
             Guid pid = Guid.NewGuid();
@@ -640,6 +694,55 @@ namespace FlareSmoke
                 "Expected bound packet loopback through SailwindCoop ModApiRuntime.Tick");
             Assert(FlareProtocol.TryDecodeLaunch(received, out FlareLaunchData decodedShot) && decodedShot.FlareUid == 512u,
                 "Decoded loopback launch payload mismatch");
+        }
+
+        private static void TestNativeHooks()
+        {
+            // Validate native reflection/Harmony targets against the installed game without
+            // creating Unity objects or entering a world.
+            Assembly game = Assembly.LoadFrom(Path.Combine(_gameDir, "Sailwind_Data", "Managed", "Assembly-CSharp.dll"));
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            Type ship = game.GetType("ShipItem", true);
+            Type pointer = game.GetType("GoPointer", true);
+            Type keeper = game.GetType("Shopkeeper", true);
+            void Check(Type t, string name, Type result, params Type[] args)
+            {
+                MethodInfo method = t.GetMethod(name, flags, null, args, null);
+                Assert(method != null && method.ReturnType == result, t.Name + "." + name);
+            }
+
+            Check(pointer, "MainButtonDown", typeof(bool));
+            Check(pointer, "AltButtonDown", typeof(bool));
+            Check(pointer, "PickUpItem", typeof(void), game.GetType("PickupableItem", true));
+            Check(keeper, "TryToSellItem", typeof(void), ship);
+            Check(keeper, "TryToBuyItem", typeof(void), ship);
+            Check(keeper, "GetLocalPrice", typeof(int), ship);
+            Check(keeper, "GetLocalPriceString", typeof(string), ship);
+            Type ui = game.GetType("BuyItemUI", true);
+            Check(ui, "ActivateUI", typeof(void), ship, keeper, typeof(string), typeof(bool));
+            Check(ui, "Update", typeof(void));
+            Check(game.GetType("PrefabsDirectory", true), "Start", typeof(void));
+            Type spawner = game.GetType("ShopItemSpawner", true);
+            Check(spawner, "Start", typeof(void));
+            Assert(spawner.GetField("item", flags)?.FieldType == ship, "ShopItemSpawner.item");
+            Assert(spawner.GetField("itemAvailableAtShop", flags)?.FieldType == typeof(bool), "stock flag");
+            Assert(spawner.GetField("respawnTimer", flags)?.FieldType == typeof(float), "respawn timer");
+            Assert(ship.GetField("shopArea", flags)?.FieldType == game.GetType("ShopArea", true), "ShopArea");
+            Assert(ship.GetField("amount", flags)?.FieldType == typeof(float), "item amount");
+        }
+
+        private static void TestConsumableBridge()
+        {
+            var bridge = new CoopModBridge("com.pander33.sailwind.signalflares", "Signal Flares", "1.1.0",
+                FlareProtocol.SchemaVersion, CoopModBridge.PolicyWorldCritical, FlareStock.Fingerprint);
+            var method = typeof(CoopModBridge).GetMethod("RegisterConsumables");
+            Assert(!(bool)method.Invoke(bridge, new object[] { null }), "invalid catalog registered");
+            foreach (string field in new[] { "_ready", "_register", "_bind", "_request", "_network" })
+            {
+                var value = typeof(CoopModBridge).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)
+                    .GetValue(bridge);
+                Assert(value != null, "Missing " + field + " - set SAILWINDCOOP_DLL to a boxed-items build");
+            }
         }
 
         private static bool HasModApiBridgeEntry(string dllPath)

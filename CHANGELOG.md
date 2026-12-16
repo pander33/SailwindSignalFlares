@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+- Equipment merchants in the three capitals now sell boxes of eight colour-specific signals. Set a box down and use Activate with a free hand to take one.
+- Individual signals can be carried on the belt. Activate or K now consumes a held signal; free launches and colour cycling are gone.
+- New saved item types make this a required world mod. Use matching SailwindCoop clients and a server build with consumable support. See the README for migration and backup requirements.
+- Multiplayer purchases, withdrawals and use wait for confirmation. Uncertain outcomes require reconciliation instead of automatic retries.
+
 ## 1.0.0
 - Initial public release and official `SailwindCoop.ModApi` reference example.
 - Added four parachute signal flare colors: **Distress Red**, **Rendezvous Green**, **Illumination White**, and **Warning Amber**.

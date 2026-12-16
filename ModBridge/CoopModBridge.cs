@@ -14,7 +14,7 @@ namespace SailwindCoop.ModBridge
     ///
     /// Compatible with C# 5.0+ and .NET Framework 4.6 (Unity Mono / net46).
     /// </summary>
-    public sealed class CoopModBridge
+    public sealed partial class CoopModBridge
     {
         public const int RequiredBridgeApiVersion = 1;
 

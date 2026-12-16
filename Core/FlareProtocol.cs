@@ -40,7 +40,7 @@ namespace SailwindSignalFlares.Core
     /// </summary>
     public static class FlareProtocol
     {
-        public const ushort SchemaVersion = 1;
+        public const ushort SchemaVersion = 2;
         public const byte PayloadFormatVersion = 1;
 
         public const ushort MsgFlareLaunched = 1;

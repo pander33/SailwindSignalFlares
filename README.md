@@ -1,93 +1,61 @@
 # Signal Flares for Sailwind
 
-Parachute signal flares for **Sailwind** — built as a clean single-DLL BepInEx 5 plugin that works both in **single-player** and seamlessly across **SailwindCoop** multiplayer sessions (LAN/Steam P2P, Embedded Bubble Host, and Dedicated `.NET 10` multi-bubble servers).
+Carry a box of eight signals, share it with your crew, and send a coloured light above the water. Each signal is a single-use inventory item. The box and its remaining supply stay in your save.
 
-This repository also serves as the **official reference example** for third-party modders integrating with **`SailwindCoop.ModApi`** via zero-dependency [`CoopModBridge.cs`](ModBridge/CoopModBridge.cs).
+## Buy and use a box
 
----
+1. Visit the **equipment merchant near the fishing hooks** in **Gold Rock City**, **Dragon Cliffs**, or **Fort Aestrin** during shop hours.
+2. Choose a box: **red** for distress, **green** for rendezvous, **white** for illumination, or **amber** for warnings. Each box contains eight of the same colour. Buy it like any other shop item. Multiplayer price: **80 local currency units**. Solo uses the shop's price.
+3. Put the purchased box on deck or on the ground. With an **empty hand**, look at it and press **Activate** (secondary action) to take one. The count on the box drops by one. You can carry the individual signal on your belt.
+4. Hold the individual signal and press **Activate** or **K**. The signal disappears from your hand and the light drifts with the wind. Other crews can see the effect in multiplayer.
 
-## Features
+You cannot take from unpaid stock, refill an empty box by reloading, or resell these items. **K** no longer creates a free signal. The colour comes from the item, not the old **J** / **Shift+K** selector.
 
-- **Four Maritime Signal Colors:**
-  - **Distress Red** — emergency / man overboard / broken mast.
-  - **Rendezvous Green** — safe harbor / convoy rallying point.
-  - **Illumination White** — extended-range `1.35x` aerial flare for night navigation and reef spotting.
-  - **Warning Amber** — squall warning / shoal / hazard nearby.
-- **Deterministic Analytical Ballistics (`26.5 s` burn):**
-  - Rockets climb to `~85–110 m` in `2.35 s` with aerodynamic drag, pop open a parachute canopy, and drift naturally with `Wind.currentWind` before quenching at sea level or burnout.
-- **Cross-Horizon Multiplayer Visibility:**
-  - In `SailwindCoop` dedicated multi-bubble worlds, flares travel via `RouteToAllSessionPeers`, making signals fired **2–8 km** away visible across separate ocean bubbles on the night horizon with distance-adaptive star glare.
-  - Late-joining or reconnecting crewmates automatically reconstruct active mid-air flares from replicated `ScopePlayer` state even across asynchronous post-join teleports.
-- **Zero External Assets:**
-  - All meshes, glow textures, particle systems, and 3D sound effects (`Launch`, `IgnitionPop`, `BurnSizzleLoop` with zero-cutoff distance rolloff and game SFX mixer routing) are generated procedurally in C#.
+## Install
 
----
+Back up your world first. Close the game, install **BepInEx 5.x x64**, then put a single copy of `SailwindSignalFlares.dll` in `BepInEx/plugins/SailwindSignalFlares/`. Remove older copies before starting Sailwind. **Solo play does not require SailwindCoop.** Keep the mod installed when loading a save that contains its items.
 
-## Controls & Configuration
+**Playing together:** everyone, including a Classic host, needs Signal Flares **1.1.0** and a matching SailwindCoop build with the **consumables API**. Unlike 1.0, this is a required world mod. The protocol number alone does not guarantee support. On a dedicated server, update the server build too. Do not put the Unity plugin in the headless server's plugin directory.
 
-| Action | Default Key | Config Key (`BepInEx/config/com.pander33.sailwind.signalflares.cfg`) |
+### Dedicated server owners
+
+- For an existing pinned world, stop the server. Back up the entire world directory, configuration and plugins. Upgrade all binaries together. If using a mod-sharing catalog or required version list, update the entry to 1.1.0.
+- Set `"AddSignalFlaresConsumablesToWorld": true` in the active `server.config.json`, restart, and keep it enabled through the first successful join and save. On a fresh world, enable this flag to require the mod from the first join.
+- Removing the flag does **not** remove the saved requirement. To roll back, restore the complete backup and matching binaries together.
+
+### If an action doesn't work
+
+- **No boxes:** check the named stall during opening hours. Stock takes about two minutes to return after a purchase. Check the BepInEx log for a prefab ID conflict if the stalls never appear.
+- **No signal:** take one from a paid box, equip that individual item and wait for the cooldown. Pressing **K** with an empty hand or a box won't work.
+- **Waiting for confirmation:** the host or server must approve purchases, withdrawals and use. If asked to reconnect, reconnect and check your hand, the box count and your balance before trying again. An unconfirmed request isn't automatically repeated.
+
+## Settings
+
+Edit `BepInEx/config/com.pander33.sailwind.signalflares.cfg` after the first launch.
+
+| Setting | Default | What it changes |
 |---|---|---|
-| Fire flare | `K` | `Controls / FireFlareKey` |
-| Cycle color | `J` *(or `Shift + K`)* | `Controls / CycleColorKey` |
+| Controls / FireFlareKey | K | Shortcut for a held signal; use None to disable the shortcut |
+| General / CooldownSeconds | 1.5 | Minimum interval between uses |
+| Visuals / LightIntensityMultiplier | 1.0 | Light cast on decks and waves |
+| Audio / FlareVolume | 0.85 | Effect volume |
 
-Additional settings:
-- `General / DefaultColor` — starting flare color (`DistressRed`, `RendezvousGreen`, `IlluminationWhite`, `WarningAmber`).
-- `General / CooldownSeconds` — minimum firing interval (`1.5 s` default, `0.5..30 s`).
-- `Visuals / LightIntensityMultiplier` — point-light intensity scale (`0.1..3.0`).
-- `Audio / FlareVolume` — spatial flare audio volume (`0.0..1.0`).
+## Build and verify
 
----
+Set `SAILWIND_DIR` to your Sailwind installation and `SAILWINDCOOP_DLL` to the updated client DLL for the bridge tests. The plugin itself has no compile-time reference to SailwindCoop.
 
-## Installation
+```powershell
+dotnet build SailwindSignalFlares.csproj -c Release -p:DeployToGame=false
+dotnet run --project Tools\FlareSmoke\FlareSmoke.csproj -c Release
+pwsh -NoProfile -File Tools\pack.ps1
+```
 
-### Players (Mod Manager — Thunderstore / r2modman)
-1. Install **SignalFlares** in r2modman / Thunderstore Mod Manager (depends automatically on `BepInExPack` `5.4.2100`).
-2. *(Optional)* Install **SailwindCoop (Protocol 134+)** to see and share flares with other crews.
+[FlareStock](Core/FlareStock.cs) defines fixed prefab IDs 24560–24563 (boxes) and 24564–24567 (singles) in red, green, white, amber order. The catalog uses schema 2 and config fingerprint `0x53460208`. [The soft bridge](ModBridge/Consumables.cs) binds the SailwindCoop extensions at runtime. [Transactions](FlareTransactions.cs) reconcile granted network IDs before displaying a result. The launch payload is a separate visual event, never an item grant.
 
-### Players (Manual BepInEx Zip)
-1. Install **BepInEx 5.x (x64)** for Sailwind.
-2. Extract the release `SignalFlares-<version>.zip` archive into your Sailwind game folder (places `SailwindSignalFlares.dll` into `BepInEx/plugins/SailwindSignalFlares/`).
-3. *(Optional)* Install **SailwindCoop (Protocol 134+)** (`Full` or `Thunderstore` edition) to share flares in multiplayer. Because this mod registers as `ClientOptional`, solo players and even unmodded friends can still play together smoothly.
+The headless checks do not run Unity. Before a release, check the following on disposable test worlds:
 
-### Building from Source
-1. Set `SAILWIND_DIR` (or override `-p:GameDir=...`) to your Sailwind installation directory if it is not `D:\SteamLibrary\steamapps\common\Sailwind`.
-2. Build or deploy:
-   ```powershell
-   dotnet build SailwindSignalFlares.csproj -c Release
-   # Optional: copy directly into BepInEx/plugins/SailwindSignalFlares/
-   dotnet build SailwindSignalFlares.csproj -c Release -p:DeployToGame=true
-   # Run headless unit & bridge-binding smoke tests:
-   dotnet run --project Tools\FlareSmoke\FlareSmoke.csproj -c Release
-   # Build release & Thunderstore archives into dist\:
-   pwsh -NoProfile -File Tools\pack.ps1
-   ```
+- Solo: inspect all three stalls and four colours, price, opening hours and restock. Buy a box, take one, save and reload at 7 and 0, and test belt storage and use.
+- Classic and dedicated: have two players try the same offer and the last item in the same box. Confirm a single debit or withdrawal and matching inventories. Test use with both controls in one frame, a missing balance, a reconnect during a request, a late join and a server restart.
+- Verify that an incompatible client cannot enter a pinned world. Check the opt-in migration and rollback on a copy, never the only save.
 
----
-
-## SailwindCoop `ModApi` Reference Walkthrough
-
-Mod authors can study this repository as a production-hardened template for adding `SailwindCoop` multiplayer sync without creating a hard compile-time dependency on `SailwindCoop.dll`:
-
-1. **Zero Compile-Time Coupling ([`ModBridge/CoopModBridge.cs`](ModBridge/CoopModBridge.cs), [`SignalFlaresPlugin.cs`](SignalFlaresPlugin.cs)):**
-   - Declare `[BepInDependency("com.sailwind.coop", BepInDependency.DependencyFlags.SoftDependency)]` and do **not** reference `SailwindCoop.dll` in `.csproj`.
-   - Attach your runtime `MonoBehaviour` to a dedicated `DontDestroyOnLoad` + `HideFlags.HideAndDontSave` runner object so `Update()` / `LateUpdate()` / `OnGUI()` remain active even when `HideManagerGameObject = true` is set in `BepInEx.cfg`.
-   - Drop `CoopModBridge.cs` from SailwindCoop's `Tools/ModApiSdk/` straight into your project. It binds `Delegate.CreateDelegate` once on startup and transparently falls back to no-op/in-memory behavior when `SailwindCoop` is absent.
-2. **Compatibility Policy (`PolicyClientOptional`):**
-   - Visual/cosmetic or quality-of-life mods register with `CoopModBridge.PolicyClientOptional`. `SailwindCoop` automatically routes packets and replicated keys only to compatible peers who also have `com.pander33.sailwind.signalflares` at matching `SchemaVersion`.
-3. **Cross-Bubble Broadcasting (`RouteToAllSessionPeers`):**
-   - For world events that must be seen miles away beyond the local simulation bubble (distress flares, lighthouse beacons, regional weather flares), pass `CoopModBridge.RouteToAllSessionPeers` instead of restricting to `RouteToBubbleMembers`.
-4. **Conquering Sailwind's Floating Origin ([`Core/FlareCoords.cs`](Core/FlareCoords.cs), [`Visuals/FlareVisualController.cs`](Visuals/FlareVisualController.cs)):**
-   - Never send raw `transform.position` over the wire: each peer's `FloatingOriginManager` shifts independently. Convert outbound open-world coordinates with `FlareCoords.ToReal(...)` (`CoopModBridge.ToRealPos`) and convert back with `FlareCoords.ToLocal(...)` (`CoopModBridge.ToLocalPos`).
-   - Parent open-world effect roots to `Refs.shiftingWorld` **and** bind `ParticleSystemSimulationSpace.Custom` to `Refs.shiftingWorld` so world visuals and emitted smoke shift atomically on `FloatingOriginManager` frames without `1000 m` emitter streaks; align camera-facing billboards in `LateUpdate()`.
-5. **Pre-Teleport & Baseline-Safe State Sync ([`Core/FlareSessionState.cs`](Core/FlareSessionState.cs)):**
-   - Do **not** blindly overwrite missing `OwnerOnly` preferences inside `SessionStarted` with local defaults (in Legacy P2P, baselines may arrive slightly after `SessionStarted` when RTT > 500 ms), and ignore non-baseline self-echoes while local preference changes are pending flush.
-   - Defer live/baseline world effects through a pending queue (`FlarePendingQueue`) until loading finishes and post-join teleports settle before evaluating horizon culling or burning deduplication IDs.
-   - Actively delete ephemeral `ScopePlayer` keys (`SetState(..., value: null)`) once their lifetime expires (`27.5 s`) — or immediately on reconnect if the local player had disconnected earlier — so burned-out transient events never linger permanently in world saves or join baselines.
-6. **Exception & Engine Discipline (`RunGuarded`):**
-   - Wrap network handlers, `StateChanged` callbacks, and user triggers in `_coop.RunGuarded(...)`, and enforce explicit `!= null` checks on all `UnityEngine.Object` references (never `?.` or `??`).
-
----
-
-## License
-
-[MIT](LICENSE)
+[Changelog](CHANGELOG.md) · [MIT license](LICENSE)
