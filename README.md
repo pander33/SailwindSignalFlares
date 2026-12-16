@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="icon.png" alt="Signal Flares for Sailwind" width="112" />
+  <img src="https://raw.githubusercontent.com/pander33/SailwindSignalFlares/main/icon.png" alt="Signal Flares for Sailwind" width="112" />
 </p>
 
 <h1 align="center">🚨 Signal Flares for Sailwind</h1>
@@ -13,7 +13,7 @@
   <a href="https://store.steampowered.com/app/1764530/"><img src="https://img.shields.io/badge/game-Sailwind-1b2838?logo=steam&logoColor=white" alt="Sailwind" /></a>
   <a href="https://github.com/BepInEx/BepInEx/releases"><img src="https://img.shields.io/badge/BepInEx-5.x-orange" alt="BepInEx 5.x" /></a>
   <a href="https://github.com/pander33/SailwindCoop"><img src="https://img.shields.io/badge/play-solo%20%2F%20co--op-2ea44f" alt="Solo and Co-op" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
+  <a href="https://github.com/pander33/SailwindSignalFlares/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
 </p>
 
 ---
@@ -51,9 +51,9 @@ Already installed? Here's how to fire your first flare:
 > 💡 **Back up your save first.** Because flare boxes and singles are saved in your world, keep this mod installed whenever you load a save that contains them.
 
 1. **Close Sailwind.**
-2. Download `SignalFlares-<version>.zip` from [GitHub Releases](https://github.com/pander33/SailwindSignalFlares/releases/latest) (or install via a Thunderstore mod manager).
+2. Install through a Thunderstore mod manager from the [Thunderstore page](https://thunderstore.io/c/sailwind/p/pander33/SignalFlares/), **or** download `SignalFlares-<version>.zip` from [GitHub Releases](https://github.com/pander33/SailwindSignalFlares/releases/latest) for a manual install.
    - *Skip **Source code** — that's not for players.*
-3. In Steam, right-click **Sailwind** → **Manage** → **Browse local files**.
+3. For a manual install, in Steam right-click **Sailwind** → **Manage** → **Browse local files**.
 4. Extract the ZIP into your Sailwind folder (next to `Sailwind.exe`), merging folders when asked.
    - *Updating? Replace the old DLL rather than keeping two copies.*
 5. Make sure this file exists, then launch Sailwind:
@@ -165,14 +165,14 @@ dotnet run --project Tools\FlareSmoke\FlareSmoke.csproj -c Release
 pwsh -NoProfile -File Tools\pack.ps1
 ```
 
-- [Core/FlareStock.cs](Core/FlareStock.cs) defines fixed prefab IDs `24560–24563` (boxes) and `24564–24567` (singles) in red, green, white, amber order (schema `2`, config fingerprint `0x53460208`).
-- [ModBridge/Consumables.cs](ModBridge/Consumables.cs) binds the SailwindCoop consumables extensions at runtime without a hard assembly dependency.
-- [FlareTransactions.cs](FlareTransactions.cs) reconciles granted network IDs before displaying a result; the launch payload is a separate visual event, never an item grant.
+- [Core/FlareStock.cs](https://github.com/pander33/SailwindSignalFlares/blob/main/Core/FlareStock.cs) defines fixed prefab IDs `24560–24563` (boxes) and `24564–24567` (singles) in red, green, white, amber order (schema `2`, config fingerprint `0x53460208`).
+- [ModBridge/Consumables.cs](https://github.com/pander33/SailwindSignalFlares/blob/main/ModBridge/Consumables.cs) binds the SailwindCoop consumables extensions at runtime without a hard assembly dependency.
+- [FlareTransactions.cs](https://github.com/pander33/SailwindSignalFlares/blob/main/FlareTransactions.cs) reconciles granted network IDs before displaying a result; the launch payload is a separate visual event, never an item grant.
 
 </details>
 
 ---
 
 <p align="center">
-  <a href="CHANGELOG.md">Changelog</a> · Released under the <a href="LICENSE">MIT License</a>.
+  <a href="https://github.com/pander33/SailwindSignalFlares/blob/main/CHANGELOG.md">Changelog</a> · Released under the <a href="https://github.com/pander33/SailwindSignalFlares/blob/main/LICENSE">MIT License</a>.
 </p>
