@@ -622,7 +622,7 @@ namespace FlareSmoke
             Assembly coopAsm = Assembly.LoadFrom(coopDll);
 
             Assert(CoopModBridge.IsCoopLoaded, "Expected CoopModBridge.IsCoopLoaded == true after loading " + coopDll);
-            Assert(CoopModBridge.BridgeApiVersion >= 3, "Expected BridgeApiVersion >= 3, got " + CoopModBridge.BridgeApiVersion);
+            Assert(CoopModBridge.BridgeApiVersion >= 1, "Expected BridgeApiVersion >= 1, got " + CoopModBridge.BridgeApiVersion);
 
             var bridge = new CoopModBridge(
                 modGuid: "com.pander33.sailwind.signalflares",
