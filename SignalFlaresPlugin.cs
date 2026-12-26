@@ -120,8 +120,8 @@ namespace SailwindSignalFlares
 
                 // Inspect self KeyLastActiveFlare already cached at join so stale disconnects are purged and live flares track TTL
                 if (localPlayerId != Guid.Empty &&
-                    _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare, out byte[] active, out _, playerId: localPlayerId))
-                    ReceiveBaseline(localPlayerId, active);
+                    _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare, out byte[] active, out uint rev, playerId: localPlayerId))
+                    ReceiveBaseline(localPlayerId, rev, active);
             });
         }
 
@@ -132,6 +132,7 @@ namespace SailwindSignalFlares
             _wasInSession = false;
             _leaving = GameState.playing;
             _ownBaseline = default;
+            _lastRetiredRevision = 0;
             _sessionState.EndSession();
             _dedup.Clear();
             _pendingLaunches.Clear();
@@ -143,15 +144,35 @@ namespace SailwindSignalFlares
             ? new EffectRunStamp(run, ms) : default;
 
         private EffectRunStamp _ownBaseline;
+        private uint _ownBaselineRevision;
+        private uint _lastRetiredRevision;
 
-        private void ReceiveBaseline(Guid playerId, byte[] value)
+        private void RetireOwn(Guid owner, uint revision)
         {
-            if (!EffectRunStamp.TryUnwrap(value, out var stamp, out byte[] payload) ||
-                !FlareProtocol.TryDecodeLaunch(payload, out var launch)) return;
+            if (owner == Guid.Empty || owner != _sessionState.LocalPlayerId || revision == 0 ||
+                revision <= _lastRetiredRevision) return;
+            _lastRetiredRevision = revision;
+            // Do not unconditionally delete the slot: a newer launch may have arrived in the meantime.
+            _coop.SubmitSingleCas(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare, null,
+                revision, playerId: owner);
+        }
+
+        private void ReceiveBaseline(Guid playerId, uint revision, byte[] value)
+        {
+            if (!FlareProtocol.TryDecodeBaseline(value, out var stamp, out var launch))
+            {
+                // Older raw events and damaged values of our format are expendable. Unknown future
+                // formats may still be meaningful to another version; never erase them.
+                if (value != null && value.Length != 0 && (value[0] == EffectRunStamp.Format ||
+                    FlareProtocol.TryDecodeLaunch(value, out _)))
+                    RetireOwn(playerId, revision);
+                return;
+            }
             _pendingLaunches.Enqueue(launch, true, Time.unscaledTime, _dedup, stamp);
             if (playerId != Guid.Empty && playerId == _sessionState.LocalPlayerId)
             {
                 _ownBaseline = stamp;
+                _ownBaselineRevision = revision;
                 CheckOwnBaseline();
             }
         }
@@ -163,6 +184,11 @@ namespace SailwindSignalFlares
             if (!now.IsValid) return; // sample can follow admission/baseline delivery
             double age = _ownBaseline.TryAge(now, out double elapsed) ? elapsed : -1;
             _ownBaseline = default;
+            if (age < 0 || age >= FlareBallistics.TotalDurationSeconds)
+            {
+                RetireOwn(_sessionState.LocalPlayerId, _ownBaselineRevision);
+                return;
+            }
             _sessionState.OnLocalBaselineActiveFlare(age, Time.unscaledTime);
         }
 
@@ -195,7 +221,7 @@ namespace SailwindSignalFlares
                 }
 
                 if (keyId == FlareProtocol.KeyLastActiveFlare && isBaseline)
-                    ReceiveBaseline(playerId, value);
+                    ReceiveBaseline(playerId, revision, value);
             });
         }
 
@@ -248,6 +274,7 @@ namespace SailwindSignalFlares
                 ResetStock();
                 _leaving = GameState.playing;
                 _ownBaseline = default;
+                _lastRetiredRevision = 0;
                 _sessionState.EndSession();
                 _dedup.Clear();
                 _pendingLaunches.Clear();

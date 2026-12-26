@@ -60,6 +60,18 @@ namespace FlareSmoke
             bridge.SendPacket(CoopModBridge.RouteToAllSessionPeers, FlareProtocol.MsgFlareLaunched, new byte[] { 1 }, reliable: true);
 
             Guid pid = Guid.NewGuid();
+            // A stale cleanup CAS must leave a replacement launch in the same active-effect slot.
+            ushort effectKey = FlareProtocol.KeyLastActiveFlare;
+            bridge.SetState(CoopModBridge.ScopePlayer, effectKey, new byte[] { 1 }, playerId: pid);
+            if (!bridge.TryGetState(CoopModBridge.ScopePlayer, effectKey, out _, out uint oldRevision, playerId: pid))
+                throw new Exception("fixture missing old active key");
+            bridge.SetState(CoopModBridge.ScopePlayer, effectKey, new byte[] { 2 }, playerId: pid);
+            byte cleanup = 255;
+            bridge.SubmitSingleCas(CoopModBridge.ScopePlayer, effectKey, null, oldRevision,
+                (req, op, status, revs, err) => cleanup = status, playerId: pid);
+            if (cleanup != CoopModBridge.ReceiptConflict ||
+                !bridge.TryGetState(CoopModBridge.ScopePlayer, effectKey, out byte[] stillActive, out _, playerId: pid) || stillActive[0] != 2)
+                throw new Exception("stale own-effect cleanup erased a newer launch");
             bool sawStateChanged = false;
             bridge.StateChanged += (sc, kId, b, v, item, p, scene, rev, del, fromServ, isBase, val) =>
             {
@@ -123,6 +135,7 @@ namespace FlareSmoke
             RunTest("FlareProtocol preferred color exact-length round-trip", TestPreferredColorRoundTrip);
             RunTest("FlareDeduplicator capacity, Contains & eviction", TestDeduplicator);
             RunTest("FlareBallistics ascent continuity, wind drift, NaN/Inf guards & quench", TestBallistics);
+            RunTest("Persisted baseline applies live launch normalization", TestBaselineNormalization);
             RunTest("FlarePendingQueue run clock, restart, duplicate, skew and teleport grace", TestPendingQueue);
             RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
             RunTest("CoopModBridge Solo/Offline fallback (isolated child AppDomain)", TestSoloBridgeChildDomain);
@@ -427,6 +440,30 @@ namespace FlareSmoke
             FlareKinematicsSample quenchedInSea = FlareBallistics.Evaluate(lowLaunch, 12.5f);
             Assert(quenchedInSea.ExpiredOrQuenched && quenchedInSea.RealPosition.Y <= FlareBallistics.SeaQuenchHeightY,
                 "Expected sea quench when Y <= 0.20f during descent");
+        }
+
+        private static void TestBaselineNormalization()
+        {
+            var run = Guid.NewGuid();
+            var data = new FlareLaunchData
+            {
+                FlareUid = 94, Color = FlareColor.DistressRed,
+                OriginReal = new FlareVec3(0, 5, 0), Direction = new FlareVec3(0, 1, 0),
+            };
+            var raw = FlareProtocol.EncodeLaunch(data);
+            // Direction Y .345 passes wire validation (.34) but launch physics floors it to .35.
+            int dir = 29;
+            Buffer.BlockCopy(BitConverter.GetBytes((float)Math.Sqrt(1 - .345 * .345)), 0, raw, dir, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(.345f), 0, raw, dir + 4, 4);
+            byte[] baseline = new EffectRunStamp(run, 250).Wrap(raw);
+            var decoder = typeof(FlareProtocol).GetMethod("TryDecodeBaseline");
+            Assert(decoder != null, "state envelope must expose the same sanitizing decode as the live path");
+            object[] args = { baseline, default(EffectRunStamp), default(FlareLaunchData) };
+            Assert((bool)decoder.Invoke(null, args), "accept legal borderline input");
+            var decoded = (FlareLaunchData)args[2];
+            Assert(Math.Abs(decoded.Direction.Y - FlareProtocol.MinLaunchDirY) < .00001, "normalize before playback");
+            args[0] = new byte[] { 0xC1 };
+            Assert(!(bool)decoder.Invoke(null, args), "refuse truncated envelope");
         }
 
         private static void TestPendingQueue()

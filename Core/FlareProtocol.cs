@@ -47,6 +47,15 @@ namespace SailwindSignalFlares.Core
         public const ushort KeyPreferredColor = 1;
         public const ushort KeyLastActiveFlare = 2;
 
+        public static bool TryDecodeBaseline(byte[] value, out EffectRunStamp stamp, out FlareLaunchData launch)
+        {
+            launch = default;
+            if (!EffectRunStamp.TryUnwrap(value, out stamp, out byte[] payload) ||
+                !TryDecodeLaunch(payload, out launch)) return false;
+            launch = SanitizeLaunch(launch);
+            return true;
+        }
+
         public const int LaunchPayloadBytes = 49;
         public const int PreferredColorBytes = 2;
         public const float MaxCoordinateMagnitude = 1e7f;
