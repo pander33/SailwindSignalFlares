@@ -135,6 +135,7 @@ namespace FlareSmoke
             RunTest("FlareProtocol preferred color exact-length round-trip", TestPreferredColorRoundTrip);
             RunTest("FlareDeduplicator capacity, Contains & eviction", TestDeduplicator);
             RunTest("FlareBallistics ascent continuity, wind drift, NaN/Inf guards & quench", TestBallistics);
+            RunTest("Owned baseline expires by monotonic observation if no network clock arrives", TestOwnBaselineTimeout);
             RunTest("Persisted baseline applies live launch normalization", TestBaselineNormalization);
             RunTest("FlarePendingQueue run clock, restart, duplicate, skew and teleport grace", TestPendingQueue);
             RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
@@ -440,6 +441,26 @@ namespace FlareSmoke
             FlareKinematicsSample quenchedInSea = FlareBallistics.Evaluate(lowLaunch, 12.5f);
             Assert(quenchedInSea.ExpiredOrQuenched && quenchedInSea.RealPosition.Y <= FlareBallistics.SeaQuenchHeightY,
                 "Expected sea quench when Y <= 0.20f during descent");
+        }
+
+        private static void TestOwnBaselineTimeout()
+        {
+            var run = Guid.NewGuid();
+            var stamp = new EffectRunStamp(run, 1000);
+            var resolver = typeof(EffectRunStamp).GetMethod("TryResolveOwnBaseline");
+            Assert(resolver != null, "owned C1 baseline with no network clock must have a finite lifetime");
+            object[] args = { default(EffectRunStamp), 15d, 15d, 30d, 0d };
+            Assert(!(bool)resolver.Invoke(stamp, args), "await first clock instead of guessing at admission");
+            args[2] = 45.01d;
+            Assert((bool)resolver.Invoke(stamp, args) && (double)args[4] < 0, "expired no-clock baseline must be retired");
+            args[0] = new EffectRunStamp(run, 2500);
+            args[2] = 16.5d;
+            Assert((bool)resolver.Invoke(stamp, args) && (double)args[4] == 1.5d, "clock arrives within TTL: resolve normal age");
+            args[0] = new EffectRunStamp(Guid.NewGuid(), 2500);
+            Assert((bool)resolver.Invoke(stamp, args) && (double)args[4] < 0, "other server run is stale");
+            args[0] = new EffectRunStamp(run, 2500);
+            args[2] = 46d;
+            Assert((bool)resolver.Invoke(stamp, args) && (double)args[4] < 0, "clock arriving after local TTL cannot revive");
         }
 
         private static void TestBaselineNormalization()

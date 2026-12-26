@@ -132,7 +132,7 @@ namespace SailwindSignalFlares
             _wasInSession = false;
             _leaving = GameState.playing;
             _ownBaseline = default;
-            _lastRetiredRevision = 0;
+            _lastRetiredRevision = _ownBaselineRevision = 0;
             _sessionState.EndSession();
             _dedup.Clear();
             _pendingLaunches.Clear();
@@ -145,6 +145,7 @@ namespace SailwindSignalFlares
 
         private EffectRunStamp _ownBaseline;
         private uint _ownBaselineRevision;
+        private float _ownBaselineReceivedAt;
         private uint _lastRetiredRevision;
 
         private void RetireOwn(Guid owner, uint revision)
@@ -169,8 +170,10 @@ namespace SailwindSignalFlares
                 return;
             }
             _pendingLaunches.Enqueue(launch, true, Time.unscaledTime, _dedup, stamp);
-            if (playerId != Guid.Empty && playerId == _sessionState.LocalPlayerId)
+            if (playerId != Guid.Empty && playerId == _sessionState.LocalPlayerId &&
+                revision > _ownBaselineRevision && revision > _lastRetiredRevision)
             {
+                _ownBaselineReceivedAt = Time.unscaledTime;
                 _ownBaseline = stamp;
                 _ownBaselineRevision = revision;
                 CheckOwnBaseline();
@@ -180,9 +183,10 @@ namespace SailwindSignalFlares
         private void CheckOwnBaseline()
         {
             if (!_ownBaseline.IsValid) return;
-            var now = Clock();
-            if (!now.IsValid) return; // sample can follow admission/baseline delivery
-            double age = _ownBaseline.TryAge(now, out double elapsed) ? elapsed : -1;
+            // A baseline's full lifetime has elapsed if no run sample was available for that long
+            // after receipt. Resolve that observed revision once; a newer launch is safe via CAS.
+            if (!_ownBaseline.TryResolveOwnBaseline(Clock(), _ownBaselineReceivedAt, Time.unscaledTime,
+                FlareSessionState.ActiveFlareStateTtlSeconds, out double age)) return;
             _ownBaseline = default;
             if (age < 0 || age >= FlareBallistics.TotalDurationSeconds)
             {
@@ -274,7 +278,7 @@ namespace SailwindSignalFlares
                 ResetStock();
                 _leaving = GameState.playing;
                 _ownBaseline = default;
-                _lastRetiredRevision = 0;
+                _lastRetiredRevision = _ownBaselineRevision = 0;
                 _sessionState.EndSession();
                 _dedup.Clear();
                 _pendingLaunches.Clear();
