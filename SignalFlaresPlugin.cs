@@ -120,14 +120,8 @@ namespace SailwindSignalFlares
 
                 // Inspect self KeyLastActiveFlare already cached at join so stale disconnects are purged and live flares track TTL
                 if (localPlayerId != Guid.Empty &&
-                    _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare, out byte[] rawSelfFlare, out _, playerId: localPlayerId) &&
-                    FlareProtocol.TryDecodeLaunch(rawSelfFlare, out FlareLaunchData selfLaunch))
-                {
-                    FlareLaunchData safeSelf = FlareProtocol.SanitizeLaunch(selfLaunch);
-                    double ageSeconds = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - safeSelf.FiredAtUtcMs) * 0.001;
-                    _sessionState.OnLocalBaselineActiveFlare(ageSeconds, Time.unscaledTime);
-                    _pendingLaunches.Enqueue(safeSelf, isBaseline: true, nowRealtimeSec: Time.unscaledTime, dedup: _dedup);
-                }
+                    _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare, out byte[] active, out _, playerId: localPlayerId))
+                    ReceiveBaseline(localPlayerId, active);
             });
         }
 
@@ -137,11 +131,39 @@ namespace SailwindSignalFlares
             ResetStock();
             _wasInSession = false;
             _leaving = GameState.playing;
+            _ownBaseline = default;
             _sessionState.EndSession();
             _dedup.Clear();
             _pendingLaunches.Clear();
             if (_visuals != null)
                 _visuals.ClearAll();
+        }
+
+        private static EffectRunStamp Clock() => CoopModBridge.TryGetNetworkRunTimeMs(out Guid run, out long ms)
+            ? new EffectRunStamp(run, ms) : default;
+
+        private EffectRunStamp _ownBaseline;
+
+        private void ReceiveBaseline(Guid playerId, byte[] value)
+        {
+            if (!EffectRunStamp.TryUnwrap(value, out var stamp, out byte[] payload) ||
+                !FlareProtocol.TryDecodeLaunch(payload, out var launch)) return;
+            _pendingLaunches.Enqueue(launch, true, Time.unscaledTime, _dedup, stamp);
+            if (playerId != Guid.Empty && playerId == _sessionState.LocalPlayerId)
+            {
+                _ownBaseline = stamp;
+                CheckOwnBaseline();
+            }
+        }
+
+        private void CheckOwnBaseline()
+        {
+            if (!_ownBaseline.IsValid) return;
+            var now = Clock();
+            if (!now.IsValid) return; // sample can follow admission/baseline delivery
+            double age = _ownBaseline.TryAge(now, out double elapsed) ? elapsed : -1;
+            _ownBaseline = default;
+            _sessionState.OnLocalBaselineActiveFlare(age, Time.unscaledTime);
         }
 
         private void OnStateChanged(
@@ -173,18 +195,7 @@ namespace SailwindSignalFlares
                 }
 
                 if (keyId == FlareProtocol.KeyLastActiveFlare && isBaseline)
-                {
-                    if (!FlareProtocol.TryDecodeLaunch(value, out FlareLaunchData launch))
-                        return;
-
-                    FlareLaunchData safeLaunch = FlareProtocol.SanitizeLaunch(launch);
-                    if (_sessionState.LocalPlayerId != Guid.Empty && playerId == _sessionState.LocalPlayerId)
-                    {
-                        double ageSeconds = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - safeLaunch.FiredAtUtcMs) * 0.001;
-                        _sessionState.OnLocalBaselineActiveFlare(ageSeconds, Time.unscaledTime);
-                    }
-                    _pendingLaunches.Enqueue(safeLaunch, isBaseline: true, nowRealtimeSec: Time.unscaledTime, dedup: _dedup);
-                }
+                    ReceiveBaseline(playerId, value);
             });
         }
 
@@ -236,6 +247,7 @@ namespace SailwindSignalFlares
                 // Recover cleanly if a session aborted after IsInSession became true but before SessionStarted/SessionEnded
                 ResetStock();
                 _leaving = GameState.playing;
+                _ownBaseline = default;
                 _sessionState.EndSession();
                 _dedup.Clear();
                 _pendingLaunches.Clear();
@@ -243,6 +255,7 @@ namespace SailwindSignalFlares
             _wasInSession = inSession;
             CheckPending();
 
+            CheckOwnBaseline();
             FlushPendingMaintenance(forceFlushColor: false, inSession: inSession);
 
             if (!GameState.playing)
@@ -253,7 +266,7 @@ namespace SailwindSignalFlares
                 // Prune expired pending flares while waiting on loading/title screens
                 _pendingLaunches.DrainReady(
                     worldReady: false,
-                    nowUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    clock: _pendingLaunches.Count == 0 ? default : Clock(),
                     nowRealtimeSec: Time.unscaledTime,
                     observerRealPos: default(FlareVec3),
                     horizonMeters: FlareVisualController.ObserverHorizonCullMeters,
@@ -267,7 +280,7 @@ namespace SailwindSignalFlares
                 _visuals.PauseActiveAudio();
                 _pendingLaunches.DrainReady(
                     worldReady: false,
-                    nowUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    clock: _pendingLaunches.Count == 0 ? default : Clock(),
                     nowRealtimeSec: Time.unscaledTime,
                     observerRealPos: default(FlareVec3),
                     horizonMeters: FlareVisualController.ObserverHorizonCullMeters,
@@ -324,7 +337,7 @@ namespace SailwindSignalFlares
 
             _pendingLaunches.DrainReady(
                 worldReady: worldSettled,
-                nowUtcMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                clock: _pendingLaunches.Count == 0 ? default : Clock(),
                 nowRealtimeSec: Time.unscaledTime,
                 observerRealPos: observerReal,
                 horizonMeters: FlareVisualController.ObserverHorizonCullMeters,
@@ -497,19 +510,21 @@ namespace SailwindSignalFlares
                     rawPayload: payload,
                     reliable: true);
 
-                if (_sessionState.LocalPlayerId != Guid.Empty)
+                var stamp = Clock();
+                byte[] active = stamp.Wrap(payload);
+                if (active != null && _sessionState.LocalPlayerId != Guid.Empty)
                 {
-                    _coop.SetState(
+                    if (_coop.SetState(
                         scope: CoopModBridge.ScopePlayer,
                         keyId: FlareProtocol.KeyLastActiveFlare,
-                        value: payload,
+                        value: active,
                         playerId: _sessionState.LocalPlayerId,
-                        visibility: CoopModBridge.VisibilityPublic);
-                    _sessionState.RecordPublishedActiveFlare(Time.unscaledTime);
+                        visibility: CoopModBridge.VisibilityPublic))
+                        _sessionState.RecordPublishedActiveFlare(Time.unscaledTime);
                 }
-                else
+                else if (active != null)
                 {
-                    _sessionState.DeferActiveFlarePublish(payload, Time.unscaledTime);
+                    _sessionState.DeferActiveFlarePublish(active, Time.unscaledTime);
                 }
             }
 

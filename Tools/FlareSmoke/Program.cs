@@ -40,6 +40,8 @@ namespace FlareSmoke
                 throw new Exception("Expected IsCoopLoaded == false in isolated Solo AppDomain");
             if (CoopModBridge.IsInSession)
                 throw new Exception("Expected IsInSession == false offline");
+            if (CoopModBridge.TryGetNetworkRunTimeMs(out Guid run, out long ms) || run != Guid.Empty || ms != 0)
+                throw new Exception("Solo cannot invent a server run or clock");
             if (CoopModBridge.Topology != CoopModBridge.TopologyOffline)
                 throw new Exception("Expected TopologyOffline == 0");
 
@@ -121,7 +123,7 @@ namespace FlareSmoke
             RunTest("FlareProtocol preferred color exact-length round-trip", TestPreferredColorRoundTrip);
             RunTest("FlareDeduplicator capacity, Contains & eviction", TestDeduplicator);
             RunTest("FlareBallistics ascent continuity, wind drift, NaN/Inf guards & quench", TestBallistics);
-            RunTest("FlarePendingQueue deferral, NTP skew & teleport grace window", TestPendingQueue);
+            RunTest("FlarePendingQueue run clock, restart, duplicate, skew and teleport grace", TestPendingQueue);
             RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
             RunTest("CoopModBridge Solo/Offline fallback (isolated child AppDomain)", TestSoloBridgeChildDomain);
             RunTest("CoopModBridge binds to SailwindCoop.dll, registers WorldCritical & syncs state/packets", TestLiveCoopBridgeBinding);
@@ -430,6 +432,8 @@ namespace FlareSmoke
         private static void TestPendingQueue()
         {
             var dedup = new FlareDeduplicator();
+            Guid run = Guid.NewGuid();
+            EffectRunStamp Stamp(long t) => new EffectRunStamp(run, t);
             var queue = new FlarePendingQueue();
 
             var boatRealPos = new FlareVec3(50000f, 3f, 50000f);
@@ -445,56 +449,92 @@ namespace FlareSmoke
             };
 
             // 1. Baseline arrives while world is still loading (not deduped!)
-            Assert(queue.Enqueue(flare, isBaseline: true, nowRealtimeSec: 1.0, dedup: dedup), "Enqueue baseline flare failed");
+            // The same one-second-old launch must render at age 1 regardless of sender wall clock.
+            foreach (int skewMs in new[] { -30_000, -1000, 0, 1000, 30_000 })
+            {
+                var skewedLaunch = flare;
+                skewedLaunch.FiredAtUtcMs = 100_000L + skewMs;
+                var skewQueue = new FlarePendingQueue();
+                float observedAge = -1f;
+                byte[] live = FlareProtocol.EncodeLaunch(skewedLaunch);
+                byte[] stamped = Stamp(100_000L).Wrap(live);
+                Assert(EffectRunStamp.TryUnwrap(stamped, out var launchedAt, out var body), "decode state envelope");
+                Assert(!EffectRunStamp.TryUnwrap(live, out _, out _) &&
+                    !FlareProtocol.TryDecodeLaunch(stamped, out _), "old/new readers must not confuse state and live formats");
+                Assert(FlareProtocol.TryDecodeLaunch(body, out skewedLaunch), "preserve current payload");
+                skewQueue.Enqueue(skewedLaunch, true, 0, null, launchedAt);
+                skewQueue.DrainReady(true, Stamp(101_000L), 0, boatRealPos, 8000, null, (l, age, sfx) => { observedAge = age; return true; });
+                Assert(Math.Abs(observedAge - 1f) < 0.001f, "late join: wrong age at wall skew " + skewMs + ": " + observedAge);
+            }
+
+            // No sample yet: defer. Same tick in a new server run: discard, without marking
+            // the UID. A real live arrival remains playable and is delivered exactly once.
+            var restart = new FlarePendingQueue();
+            var seen = new FlareDeduplicator();
+            Assert(!restart.Enqueue(flare, true, 0, seen), "no clock on legacy baseline");
+            Assert(restart.Enqueue(flare, true, 0, seen, Stamp(100_000)), "stamp a join baseline");
+            int delivered = 0;
+            void Drain(EffectRunStamp clock) => restart.DrainReady(true, clock, 0, boatRealPos, 8000, seen, (l, age, sfx) => { delivered++; return true; });
+            Drain(default);
+            Assert(restart.Count == 1 && delivered == 0, "wait for network clock");
+            Drain(new EffectRunStamp(Guid.NewGuid(), 101_000));
+            Assert(restart.Count == 0 && delivered == 0 && !seen.Contains(flare.FlareUid), "server restart cannot replay previous run");
+            restart.Enqueue(flare, true, 0, seen, Stamp(1_000));
+            Drain(Stamp(101_000));
+            Assert(restart.Count == 0 && delivered == 0, "same run, truly expired");
+            restart.Enqueue(flare, true, 0, seen, Stamp(100_000));
+            Assert(restart.Enqueue(flare, false, 0, seen), "live wins over queued baseline");
+            Drain(default);
+            Assert(!restart.Enqueue(flare, true, 0, seen, Stamp(100_000)) && delivered == 1, "late baseline cannot duplicate live");
+
+            Assert(queue.Enqueue(flare, isBaseline: true, nowRealtimeSec: 1.0, dedup: dedup, stamp: Stamp(100_000L)), "Enqueue baseline flare failed");
             int spawnedCount = 0;
             float spawnedAge = -1f;
             bool spawnedLaunchSfx = true;
-            queue.DrainReady(false, 105_000L, 1.0, preTeleportPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; spawnedAge = age; spawnedLaunchSfx = sfx; return true; });
+            queue.DrainReady(false, Stamp(105_000L), 1.0, preTeleportPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; spawnedAge = age; spawnedLaunchSfx = sfx; return true; });
             Assert(spawnedCount == 0 && queue.Count == 1 && !dedup.Contains(701u), "Loading frame must keep entry queued without burning dedup");
 
             // 2. World finishes loading 3 frames (< 2.5s) before Teleport.Tick moves camera -> within baseline grace window, NOT culled!
             for (int f = 0; f < 3; f++)
-                queue.DrainReady(true, 105_000L, 1.1 + f * 0.1, preTeleportPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; return true; });
+                queue.DrainReady(true, Stamp(105_000L), 1.1 + f * 0.1, preTeleportPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; return true; });
             Assert(spawnedCount == 0 && queue.Count == 1 && !dedup.Contains(701u), "Pre-teleport grace window must hold baseline entry");
 
             // 3. Even if SpawnFlare temporarily refuses (returns false), entry stays queued and dedup is NOT burned
             bool acceptSpawn = false;
-            queue.DrainReady(true, 105_000L, 1.4, boatRealPos, 8000f, dedup, (l, age, sfx) => acceptSpawn);
+            queue.DrainReady(true, Stamp(105_000L), 1.4, boatRealPos, 8000f, dedup, (l, age, sfx) => acceptSpawn);
             Assert(queue.Count == 1 && !dedup.Contains(701u), "Failed SpawnFlare return false must preserve queue entry and dedup");
 
             // 4. Teleport lands player near boat -> spawns at age 5.0s with baseline SFX disabled!
             acceptSpawn = true;
-            queue.DrainReady(true, 105_000L, 1.45, boatRealPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; spawnedAge = age; spawnedLaunchSfx = sfx; return acceptSpawn; });
+            queue.DrainReady(true, Stamp(105_000L), 1.45, boatRealPos, 8000f, dedup, (l, age, sfx) => { spawnedCount++; spawnedAge = age; spawnedLaunchSfx = sfx; return acceptSpawn; });
             Assert(spawnedCount == 1 && Math.Abs(spawnedAge - 5.0f) < 0.01f && !spawnedLaunchSfx && queue.Count == 0 && dedup.Contains(701u),
                 "Post-teleport drain failed");
 
-            // 5. NTP negative clock skew (-10s) accepted and clamped to 0s; -25s rejected
+            // 5. Small network-estimate jitter (-100 ms) is clamped to zero; clearly future stamps are refused
             var skewed = flare;
             skewed.FlareUid = 702u;
-            skewed.FiredAtUtcMs = 110_000L; // 10s ahead of local clock 100_000L
-            Assert(queue.Enqueue(skewed, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup), "Enqueue skewed failed");
+            Assert(queue.Enqueue(skewed, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup, stamp: Stamp(100_100L)), "Enqueue skewed failed");
             float skewedAge = -1f;
-            queue.DrainReady(true, 100_000L, 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => { skewedAge = age; return true; });
-            Assert(Math.Abs(skewedAge) < 0.001f, "-10s skew should clamp age to 0s");
+            queue.DrainReady(true, Stamp(100_000L), 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => { skewedAge = age; return true; });
+            Assert(Math.Abs(skewedAge) < 0.001f, "-100ms network estimate should clamp age to 0s");
 
             var tooSkewed = flare;
             tooSkewed.FlareUid = 703u;
-            tooSkewed.FiredAtUtcMs = 125_000L; // 25s ahead -> exceeds -15s guard
-            Assert(queue.Enqueue(tooSkewed, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup), "Enqueue extreme skew failed");
+            Assert(queue.Enqueue(tooSkewed, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup, stamp: Stamp(125_000L)), "Enqueue extreme skew failed");
             int extremeCount = 0;
-            queue.DrainReady(true, 100_000L, 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
+            queue.DrainReady(true, Stamp(100_000L), 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
             Assert(extremeCount == 0 && queue.Count == 0, "-25s skewed flare should be dropped");
 
             // 6. Distant baseline flare is culled after SettledBaselineCullGraceSeconds (2.5s), and loading resets grace timer
             var farBaseFlare = flare;
             farBaseFlare.FlareUid = 704u;
             farBaseFlare.OriginReal = new FlareVec3(90000f, 3f, 90000f);
-            Assert(queue.Enqueue(farBaseFlare, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup), "Enqueue far baseline flare failed");
-            queue.DrainReady(true, 102_000L, 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // starts timer at 2.0
-            queue.DrainReady(false, 104_000L, 4.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // loading resets timer
-            queue.DrainReady(true, 105_000L, 5.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // restarts timer at 5.0
+            Assert(queue.Enqueue(farBaseFlare, isBaseline: true, nowRealtimeSec: 2.0, dedup: dedup, stamp: Stamp(100_000L)), "Enqueue far baseline flare failed");
+            queue.DrainReady(true, Stamp(102_000L), 2.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // starts timer at 2.0
+            queue.DrainReady(false, Stamp(104_000L), 4.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // loading resets timer
+            queue.DrainReady(true, Stamp(105_000L), 5.0, boatRealPos, 8000f, dedup, (l, age, sfx) => true); // restarts timer at 5.0
             Assert(queue.Count == 1, "Loading reset should keep baseline flare alive at t=5.0");
-            queue.DrainReady(true, 107_600L, 7.6, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
+            queue.DrainReady(true, Stamp(107_600L), 7.6, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
             Assert(extremeCount == 0 && queue.Count == 0 && dedup.Contains(704u), "Expected out-of-range baseline flare culled after 2.5s grace window");
 
             // 7. Live 12 km flare is NOT culled across >10 frames / >2.5s so sailing into 8 km spawns it cleanly!
@@ -503,10 +543,10 @@ namespace FlareSmoke
             distantLiveFlare.OriginReal = new FlareVec3(62000f, 3f, 50000f); // 12 km from boatRealPos (50000, 3, 50000)
             Assert(queue.Enqueue(distantLiveFlare, isBaseline: false, nowRealtimeSec: 10.0, dedup: dedup), "Enqueue distant live flare failed");
             for (int f = 0; f < 25; f++)
-                queue.DrainReady(true, 110_000L, 10.0 + f * 0.25, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
+                queue.DrainReady(true, Stamp(110_000L), 10.0 + f * 0.25, boatRealPos, 8000f, dedup, (l, age, sfx) => { extremeCount++; return true; });
             Assert(queue.Count == 1 && !dedup.Contains(705u), "Live 12 km flare must stay queued until observer sails inside 8 km or burnout");
             int liveInRangeCount = 0;
-            queue.DrainReady(true, 116_500L, 16.5, new FlareVec3(55000f, 3f, 50000f), 8000f, dedup, (l, age, sfx) => { liveInRangeCount++; return true; });
+            queue.DrainReady(true, Stamp(116_500L), 16.5, new FlareVec3(55000f, 3f, 50000f), 8000f, dedup, (l, age, sfx) => { liveInRangeCount++; return true; });
             Assert(liveInRangeCount == 1 && queue.Count == 0 && dedup.Contains(705u), "Expected live flare to spawn once ship sailed within 8 km");
         }
 

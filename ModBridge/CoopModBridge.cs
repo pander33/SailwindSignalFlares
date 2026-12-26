@@ -524,6 +524,15 @@ namespace SailwindCoop.ModBridge
             return copy;
         }
 
+        private delegate bool ReadRunClock(out Guid run, out long tickMs);
+        private static ReadRunClock _readRunClock;
+
+        public static bool TryGetNetworkRunTimeMs(out Guid run, out long tickMs)
+        {
+            run = Guid.Empty; tickMs = 0;
+            return EnsureBound() && _readRunClock != null && _readRunClock(out run, out tickMs);
+        }
+
         private static bool EnsureBound()
         {
             if (_bindAttempted) return _bound;
@@ -576,6 +585,10 @@ namespace SailwindCoop.ModBridge
                     _sendMediaStream = Bind<SendMediaStreamDel>(entryType, "SendMediaStream");
                     _registerStreamHandler = Bind<RegisterStreamHandlerDel>(entryType, "RegisterStreamHandler");
                     _runGuarded = Bind<Action<string, Action>>(entryType, "RunGuarded");
+                    // Older bridges still register the mod and deliver all live packets.
+                    _readRunClock = entryType.GetMethod("TryGetNetworkRunTimeMs", BindingFlags.Public | BindingFlags.Static, null,
+                        new[] { typeof(Guid).MakeByRefType(), typeof(long).MakeByRefType() }, null) is MethodInfo clock
+                        ? Delegate.CreateDelegate(typeof(ReadRunClock), clock, false) as ReadRunClock : null;
                     _bound = true;
                 }
                 catch

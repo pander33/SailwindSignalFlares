@@ -13,12 +13,12 @@ namespace SailwindSignalFlares.Core
     {
         public const int MaxPending = 32;
         public const double SettledBaselineCullGraceSeconds = 2.5;
-        public const double BaselineMaxNegativeSkewSeconds = 15.0;
 
         private sealed class Entry
         {
             public FlareLaunchData Launch;
             public bool IsBaseline;
+            public EffectRunStamp Stamp;
             public double ReceivedRealtimeSec;
             public double FirstSettledOutOfRangeRealtimeSec;
         }
@@ -27,8 +27,9 @@ namespace SailwindSignalFlares.Core
 
         public int Count => _entries.Count;
 
-        public bool Enqueue(in FlareLaunchData launch, bool isBaseline, double nowRealtimeSec, FlareDeduplicator dedup)
+        public bool Enqueue(in FlareLaunchData launch, bool isBaseline, double nowRealtimeSec, FlareDeduplicator dedup, EffectRunStamp stamp = default)
         {
+            if (isBaseline && !stamp.IsValid) return false;
             if (launch.FlareUid == 0u)
                 return false;
             if (dedup != null && dedup.Contains(launch.FlareUid))
@@ -37,7 +38,15 @@ namespace SailwindSignalFlares.Core
             for (int i = 0; i < _entries.Count; i++)
             {
                 if (_entries[i].Launch.FlareUid == launch.FlareUid)
+                {
+                    if (!isBaseline && _entries[i].IsBaseline)
+                    {
+                        // A live packet wins over an unverified/stale baseline with the same UID.
+                        _entries.RemoveAt(i);
+                        break;
+                    }
                     return false;
+                }
             }
 
             if (_entries.Count >= MaxPending)
@@ -47,6 +56,7 @@ namespace SailwindSignalFlares.Core
             {
                 Launch = launch,
                 IsBaseline = isBaseline,
+                Stamp = stamp,
                 ReceivedRealtimeSec = nowRealtimeSec,
                 FirstSettledOutOfRangeRealtimeSec = -1.0,
             });
@@ -55,7 +65,7 @@ namespace SailwindSignalFlares.Core
 
         public void DrainReady(
             bool worldReady,
-            long nowUtcMs,
+            EffectRunStamp clock,
             double nowRealtimeSec,
             in FlareVec3 observerRealPos,
             float horizonMeters,
@@ -79,13 +89,15 @@ namespace SailwindSignalFlares.Core
                 float ageSeconds;
                 if (entry.IsBaseline)
                 {
-                    double rawAge = (nowUtcMs - entry.Launch.FiredAtUtcMs) * 0.001;
-                    if (rawAge < -BaselineMaxNegativeSkewSeconds || rawAge >= FlareBallistics.TotalDurationSeconds - 0.5)
+                    // Baselines can precede the first sample. Never guess their UTC age or replay
+                    // them after a restart. Missing-clock entries age out even on older runtimes.
+                    if (!clock.IsValid && nowRealtimeSec - entry.ReceivedRealtimeSec < FlareBallistics.TotalDurationSeconds) continue;
+                    if (!entry.Stamp.TryAge(clock, out double age) || age >= FlareBallistics.TotalDurationSeconds - 0.5)
                     {
                         _entries.RemoveAt(i--);
                         continue;
                     }
-                    ageSeconds = rawAge < 0.0 ? 0f : (float)rawAge;
+                    ageSeconds = (float)age;
                 }
                 else
                 {
@@ -303,7 +315,7 @@ namespace SailwindSignalFlares.Core
             if (_deferredActiveFlarePayload != null || HasPublishedActiveFlare)
                 return;
 
-            if (ageSeconds < -FlarePendingQueue.BaselineMaxNegativeSkewSeconds || ageSeconds >= FlareBallistics.TotalDurationSeconds)
+            if (ageSeconds < 0 || ageSeconds >= FlareBallistics.TotalDurationSeconds)
             {
                 _needsDeleteStalePublishedFlare = true;
             }
