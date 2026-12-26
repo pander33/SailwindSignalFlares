@@ -193,7 +193,7 @@ namespace SailwindSignalFlares
                 RetireOwn(_sessionState.LocalPlayerId, _ownBaselineRevision);
                 return;
             }
-            _sessionState.OnLocalBaselineActiveFlare(age, Time.unscaledTime);
+            _sessionState.OnLocalBaselineActiveFlare(age, Time.unscaledTime, _ownBaselineRevision);
         }
 
         private void OnStateChanged(
@@ -224,8 +224,11 @@ namespace SailwindSignalFlares
                     return;
                 }
 
-                if (keyId == FlareProtocol.KeyLastActiveFlare && isBaseline)
-                    ReceiveBaseline(playerId, revision, value);
+                if (keyId == FlareProtocol.KeyLastActiveFlare)
+                {
+                    _sessionState.ObserveActivePublication(playerId, revision, value);
+                    if (isBaseline) ReceiveBaseline(playerId, revision, value);
+                }
             });
         }
 
@@ -387,6 +390,16 @@ namespace SailwindSignalFlares
                 lightIntensityMultiplier: _cfgLightIntensityMultiplier.Value);
         }
 
+        // The committed cache can already contain our echo when SetState completed synchronously.
+        // Match its exact payload; observing any other revision is not sufficient.
+        private void ObserveCachedPublication()
+        {
+            Guid owner = _sessionState.LocalPlayerId;
+            if (owner != Guid.Empty && _coop.TryGetState(CoopModBridge.ScopePlayer, FlareProtocol.KeyLastActiveFlare,
+                out byte[] value, out uint rev, playerId: owner))
+                _sessionState.ObserveActivePublication(owner, rev, value);
+        }
+
         private void FlushPendingMaintenance(bool forceFlushColor, bool inSession)
         {
             _sessionState.PollMaintenance(
@@ -431,17 +444,11 @@ namespace SailwindSignalFlares
                     value: publishDeferredActiveFlare,
                     playerId: _sessionState.LocalPlayerId,
                     visibility: CoopModBridge.VisibilityPublic);
+                ObserveCachedPublication();
             }
 
-            if (clearPublishedActiveFlare && _sessionState.LocalPlayerId != Guid.Empty)
-            {
-                _coop.SetState(
-                    scope: CoopModBridge.ScopePlayer,
-                    keyId: FlareProtocol.KeyLastActiveFlare,
-                    value: null,
-                    playerId: _sessionState.LocalPlayerId,
-                    visibility: CoopModBridge.VisibilityPublic);
-            }
+            if (clearPublishedActiveFlare)
+                RetireOwn(_sessionState.LocalPlayerId, _sessionState.TakeCleanupRevision());
         }
 
         private void OnDefaultColorConfigChanged(object sender, EventArgs e)
@@ -551,7 +558,10 @@ namespace SailwindSignalFlares
                         value: active,
                         playerId: _sessionState.LocalPlayerId,
                         visibility: CoopModBridge.VisibilityPublic))
-                        _sessionState.RecordPublishedActiveFlare(Time.unscaledTime);
+                    {
+                        _sessionState.RecordPublishedActiveFlare(Time.unscaledTime, active);
+                        ObserveCachedPublication();
+                    }
                 }
                 else if (active != null)
                 {

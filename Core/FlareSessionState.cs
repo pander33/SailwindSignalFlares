@@ -173,6 +173,41 @@ namespace SailwindSignalFlares.Core
         private float _flushNetworkAt;
         private float _flushConfigAt;
         private float _clearPublishedAt;
+        private uint _activeRevision, _dueCleanupRevision;
+        private byte[] _awaitingActivePublication;
+
+        private void ResetCleanup()
+        {
+            _activeRevision = _dueCleanupRevision = 0;
+            _awaitingActivePublication = null;
+        }
+
+        // Match a local publication only to its own committed state echo, never to whatever value
+        // happens to occupy the player's active-effect key at expiration.
+        public void ObserveActivePublication(Guid playerId, uint revision, byte[] payload)
+        {
+            if (playerId == Guid.Empty || playerId != LocalPlayerId || revision == 0 ||
+                _awaitingActivePublication == null || payload == null ||
+                payload.Length != _awaitingActivePublication.Length) return;
+            for (int i = 0; i < payload.Length; ++i)
+                if (payload[i] != _awaitingActivePublication[i]) return;
+            _activeRevision = revision;
+            _awaitingActivePublication = null;
+        }
+
+        public uint TakeCleanupRevision()
+        {
+            uint revision = _dueCleanupRevision;
+            _dueCleanupRevision = 0;
+            return revision;
+        }
+
+        private void ExpireCleanup()
+        {
+            _dueCleanupRevision = _activeRevision;
+            _activeRevision = 0;
+            _awaitingActivePublication = null;
+        }
         private bool _preSessionNetworkColorPending;
         private bool _needsDeleteStalePublishedFlare;
         private byte[] _deferredActiveFlarePayload;
@@ -191,6 +226,7 @@ namespace SailwindSignalFlares.Core
 
         public void BeginSession(Guid localPlayerId, bool hasServerColor, FlareColor serverColor)
         {
+            ResetCleanup();
             LocalPlayerId = localPlayerId;
             HasPublishedActiveFlare = false;
             _needsDeleteStalePublishedFlare = false;
@@ -223,6 +259,7 @@ namespace SailwindSignalFlares.Core
 
         public void EndSession()
         {
+            ResetCleanup();
             LocalPlayerId = Guid.Empty;
             PreferredColorNetworkDirty = false;
             _preSessionNetworkColorPending = false;
@@ -295,8 +332,10 @@ namespace SailwindSignalFlares.Core
             }
         }
 
-        public void RecordPublishedActiveFlare(float nowUnscaled)
+        public void RecordPublishedActiveFlare(float nowUnscaled, byte[] payload = null)
         {
+            ResetCleanup();
+            _awaitingActivePublication = payload;
             HasPublishedActiveFlare = true;
             _clearPublishedAt = nowUnscaled + ActiveFlareStateTtlSeconds;
             _needsDeleteStalePublishedFlare = false;
@@ -310,10 +349,14 @@ namespace SailwindSignalFlares.Core
             _needsDeleteStalePublishedFlare = false;
         }
 
-        public void OnLocalBaselineActiveFlare(double ageSeconds, float nowUnscaled)
+        public void OnLocalBaselineActiveFlare(double ageSeconds, float nowUnscaled, uint revision = 0)
         {
-            if (_deferredActiveFlarePayload != null || HasPublishedActiveFlare)
+            if (_deferredActiveFlarePayload != null || _awaitingActivePublication != null ||
+                (HasPublishedActiveFlare && (revision == 0 || revision <= _activeRevision)))
                 return;
+            _activeRevision = revision;
+            _needsDeleteStalePublishedFlare = false;
+            HasPublishedActiveFlare = false;
 
             if (ageSeconds < 0 || ageSeconds >= FlareBallistics.TotalDurationSeconds)
             {
@@ -369,7 +412,7 @@ namespace SailwindSignalFlares.Core
                 if (nowUnscaled - firedAt < FlareBallistics.TotalDurationSeconds - 0.5f)
                 {
                     publishDeferredActiveFlare = payload;
-                    RecordPublishedActiveFlare(firedAt);
+                    RecordPublishedActiveFlare(firedAt, payload);
                 }
             }
 
@@ -378,6 +421,7 @@ namespace SailwindSignalFlares.Core
             {
                 _needsDeleteStalePublishedFlare = false;
                 HasPublishedActiveFlare = false;
+                ExpireCleanup();
                 clearPublishedActiveFlare = true;
             }
         }
