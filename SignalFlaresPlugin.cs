@@ -19,7 +19,7 @@ namespace SailwindSignalFlares
     {
         public const string ModGuid = "com.pander33.sailwind.signalflares";
         public const string ModName = "Signal Flares";
-        public const string ModVersion = "1.1.0";
+        public const string ModVersion = "1.1.1";
 
         private ConfigEntry<KeyCode> _cfgFireKey;
         private ConfigEntry<FlareColor> _cfgDefaultColor;

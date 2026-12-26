@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using SailwindCoop.ModBridge;
+using SailwindSignalFlares;
 using SailwindSignalFlares.Core;
 
 namespace FlareSmoke
@@ -48,7 +49,7 @@ namespace FlareSmoke
             var bridge = new CoopModBridge(
                 modGuid: "com.pander33.sailwind.signalflares",
                 displayName: "Signal Flares",
-                modVersion: "1.1.0",
+                modVersion: SignalFlaresPlugin.ModVersion,
                 schemaVersion: FlareProtocol.SchemaVersion,
                 requirementPolicy: CoopModBridge.PolicyWorldCritical, configFingerprint: FlareStock.Fingerprint);
 
@@ -148,9 +149,16 @@ namespace FlareSmoke
 
         private static int Main(string[] args)
         {
+            bool soloOnly = args.Length == 1 && args[0] == "--solo";
+            if (args.Length != 0 && !soloOnly)
+            {
+                Console.Error.WriteLine("Usage: FlareSmoke [--solo]");
+                return 2;
+            }
             _gameDir = ResolveGameDir();
             RegisterAssemblyResolver();
 
+            RunTest("Release assembly and BepInEx plugin advertise the same version", TestReleaseIdentity);
             RunTest("Consumable boxes: 4 colours, 8 units, owned/held, invalid states", TestFlareStock);
             RunTest("Order receipts, reconnects and regional shelf keys", TestOrders);
             RunTest("Native game purchase, inventory and shop hook signatures", TestNativeHooks);
@@ -165,9 +173,11 @@ namespace FlareSmoke
             RunTest("FlarePendingQueue run clock, restart, duplicate, skew and teleport grace", TestPendingQueue);
             RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
             RunTest("CoopModBridge Solo/Offline fallback (isolated child AppDomain)", TestSoloBridgeChildDomain);
-            RunTest("CoopModBridge binds to SailwindCoop.dll, registers WorldCritical & syncs state/packets", TestLiveCoopBridgeBinding);
-
-            RunTest("Optional consumables bridge: exact delegate bindings and refused empty catalog", TestConsumableBridge);
+            if (!soloOnly)
+            {
+                RunTest("CoopModBridge binds to SailwindCoop.dll, registers WorldCritical & syncs state/packets", TestLiveCoopBridgeBinding);
+                RunTest("Optional consumables bridge: exact delegate bindings and refused empty catalog", TestConsumableBridge);
+            }
 
             Console.WriteLine();
             Console.WriteLine("FlareSmoke summary: " + _passed + " passed, " + _failed + " failed.");
@@ -193,6 +203,22 @@ namespace FlareSmoke
         {
             if (!cond)
                 throw new Exception(message);
+        }
+
+        private static void TestReleaseIdentity()
+        {
+            Assembly plugin = typeof(FlareStock).Assembly;
+            string assemblyVersion = plugin.GetName().Version.ToString(3);
+            Assert(assemblyVersion == SignalFlaresPlugin.ModVersion, "Assembly and ModApi registration versions differ");
+            Type pluginType = plugin.GetType("SailwindSignalFlares.SignalFlaresPlugin", true);
+            foreach (var attribute in CustomAttributeData.GetCustomAttributes(pluginType))
+                if (attribute.AttributeType.FullName == "BepInEx.BepInPlugin")
+                {
+                    Assert((string)attribute.ConstructorArguments[2].Value == assemblyVersion,
+                        "BepInEx vendor version differs from the release assembly");
+                    return;
+                }
+            throw new Exception("Missing BepInEx plugin metadata");
         }
 
         private static void TestFlareStock()
@@ -801,7 +827,7 @@ namespace FlareSmoke
             var bridge = new CoopModBridge(
                 modGuid: "com.pander33.sailwind.signalflares",
                 displayName: "Signal Flares",
-                modVersion: "1.1.0",
+                modVersion: SignalFlaresPlugin.ModVersion,
                 schemaVersion: FlareProtocol.SchemaVersion,
                 requirementPolicy: CoopModBridge.PolicyWorldCritical, configFingerprint: FlareStock.Fingerprint);
 
@@ -831,6 +857,11 @@ namespace FlareSmoke
             Assert(spec != null, "Expected ModRegistrationSpec on handle");
             object req = spec.GetType().GetProperty("Requirement")?.GetValue(spec, null);
             Assert(string.Equals(req?.ToString(), "WorldCritical", StringComparison.Ordinal), "Expected WorldCritical policy, got " + req);
+
+            Assert((string)spec.GetType().GetProperty("ModVersion").GetValue(spec, null) == SignalFlaresPlugin.ModVersion,
+                "SailwindCoop did not retain the actual Signal Flares release version");
+            Assert((uint)spec.GetType().GetProperty("PrefabFingerprint").GetValue(spec, null) == 0x5FF05FF7u,
+                "SailwindCoop did not recognize this release's schema-2 consumables; update the Co-op build");
 
             // Bound SetState -> TryGetState -> delete -> packet loopback via ModApiRuntime.Tick
             Guid pid = Guid.NewGuid();
@@ -907,7 +938,7 @@ namespace FlareSmoke
 
         private static void TestConsumableBridge()
         {
-            var bridge = new CoopModBridge("com.pander33.sailwind.signalflares", "Signal Flares", "1.1.0",
+            var bridge = new CoopModBridge("com.pander33.sailwind.signalflares", "Signal Flares", SignalFlaresPlugin.ModVersion,
                 FlareProtocol.SchemaVersion, CoopModBridge.PolicyWorldCritical, FlareStock.Fingerprint);
             var method = typeof(CoopModBridge).GetMethod("RegisterConsumables");
             Assert(!(bool)method.Invoke(bridge, new object[] { null }), "invalid catalog registered");

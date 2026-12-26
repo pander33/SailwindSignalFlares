@@ -64,7 +64,7 @@ Already installed? Here's how to fire your first flare:
 ### 👥 Playing With Friends (SailwindCoop)
 
 - **Solo:** Works out of the box with BepInEx 5 alone.
-- **Multiplayer (P2P or Dedicated Server):** Because v1.1.0 adds new saved items, **everyone in the session** (host and guests) must have **Signal Flares 1.1.0** and a matching **SailwindCoop** build with consumables support.
+- **Multiplayer:** Install **Signal Flares 1.1.1** on the host and all guests. Use a matching **SailwindCoop** build that explicitly supports the 1.1.1 boxed flares. Co-op builds that accept only 1.1.0 are not compatible.
 - **Dedicated Servers:** Update the server build as well, and see the dedicated server setup section below. *(Do **not** put `SailwindSignalFlares.dll` in the headless server's plugin folder.)*
 
 ---
@@ -116,7 +116,7 @@ Each box holds **8 single-use flares** of one colour. In multiplayer, a box cost
 - **My purchase or flare launch didn't go through in multiplayer**
   In co-op, the host or server confirms purchases, withdrawals, and launches before updating your inventory. If your connection hiccups and you're asked to reconnect, check your hand, the box count, and your coin balance before trying again — unconfirmed actions aren't automatically retried.
 - **Friends can't join or can't see my flares**
-  Make sure everyone (host, guests, and dedicated server if used) is running **Signal Flares 1.1.0** and a matching **SailwindCoop** build with consumables support.
+  Check that all players have **Signal Flares 1.1.1** and matching **SailwindCoop** builds that support it. If using a dedicated server, update the server build and any pinned mod version too. Do not copy the Unity plugin to the headless server.
 
 Found a bug? Report it on [GitHub Issues](https://github.com/pander33/SailwindSignalFlares/issues) with your Sailwind version, mod version, and `BepInEx/LogOutput.log`.
 
@@ -147,7 +147,7 @@ Save the file and restart Sailwind.
 <details>
 <summary><strong>🖥️ Dedicated Server Owners</strong></summary>
 
-- **Existing worlds:** Stop the server and back up the entire world directory, configuration, and plugins before upgrading. Upgrade the server and all clients together. If you use a mod-sharing catalog or required version list, update Signal Flares to `1.1.0`.
+- **Existing worlds:** Stop the server and back up the entire world directory, configuration, and plugins before upgrading. Upgrade the server and all clients together. If you use a mod-sharing catalog or required version list, update Signal Flares to `1.1.1`.
 - **Enable consumables on the world:** Set `"AddSignalFlaresConsumablesToWorld": true` in your active `server.config.json`, restart the server, and keep it enabled through the first successful join and save. On a fresh world, enable this flag before the first join to require the mod from the start.
 - **No Unity DLL on the server:** Do **not** place `SailwindSignalFlares.dll` in the headless server's plugin folder.
 - **Rollback:** Removing the config flag does **not** remove the saved world requirement. To roll back, restore the complete world backup and matching binaries together.
@@ -161,6 +161,9 @@ Set `SAILWIND_DIR` to your Sailwind installation (and `SAILWINDCOOP_DLL` to a ma
 
 ```powershell
 dotnet build SailwindSignalFlares.csproj -c Release -p:DeployToGame=false
+# Solo checks require no SailwindCoop DLL:
+dotnet run --project Tools\FlareSmoke\FlareSmoke.csproj -c Release -- --solo
+# Full checks also load the SailwindCoop DLL:
 dotnet run --project Tools\FlareSmoke\FlareSmoke.csproj -c Release
 pwsh -NoProfile -File Tools\pack.ps1
 ```

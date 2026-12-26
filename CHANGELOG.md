@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+- Join or reconnect while a flare is in the air and you see it at its current stage, without a second launch sound. Expired flares and flares from a previous server run do not reappear.
+- If the server clock is unavailable, the late-join replay is skipped rather than guessed. Cleaning up an expired flare no longer risks clearing a newer launch.
+- No changes to boxed stock, item IDs, prices, controls, or live launch packets. Solo still requires only BepInEx. For multiplayer, update clients and the server to a SailwindCoop build that recognizes Signal Flares 1.1.1. Update any explicit mod version pins as well.
+
 ## 1.1.0
 - Equipment merchants in the three capitals now sell boxes of eight colour-specific signals. Set a box down and use Activate with a free hand to take one.
 - Individual signals can be carried on the belt. Activate or K now consumes a held signal; free launches and colour cycling are gone.

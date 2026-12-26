@@ -1,6 +1,6 @@
 {
     "name": "SignalFlares",
-    "version_number": "1.1.0",
+    "version_number": "1.1.1",
     "website_url": "https://github.com/pander33/SailwindSignalFlares",
     "description": "Buy boxes of eight coloured signals at capital equipment shops. Carry one on your belt and signal other crews. Solo or matching SailwindCoop consumables builds.",
     "dependencies": [
