@@ -7,7 +7,7 @@
   <PropertyGroup>
     <TargetFramework>net46</TargetFramework>
     <AssemblyName>SailwindSignalFlares</AssemblyName>
-    <Version>1.1.1</Version>
+    <Version>1.1.2</Version>
     <RootNamespace>SailwindSignalFlares</RootNamespace>
     <LangVersion>9.0</LangVersion>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
@@ -28,6 +28,7 @@
     <Compile Remove="Tools\**\*.cs" />
     <Compile Remove="bin\**\*.cs" />
     <Compile Remove="obj\**\*.cs" />
+    <EmbeddedResource Include="Assets\Audio\*.wav" />
   </ItemGroup>
 
   <ItemGroup>

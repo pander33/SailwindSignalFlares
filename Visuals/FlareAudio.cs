@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using BepInEx.Logging;
 using SailwindSignalFlares.Core;
@@ -8,42 +10,44 @@ using UnityEngine.Audio;
 namespace SailwindSignalFlares.Visuals
 {
     /// <summary>
-    /// Procedural 3D sound synthesis with custom 0-cutoff distance rolloff and Sailwind SFX AudioMixer
-    /// routing so sounds integrate cleanly without external AssetBundles.
+    /// 3D flare audio manager backed by embedded CC0 real recordings (two curated variations each
+    /// for flare launch and sky ignition pop, plus a seamless burning road-flare loop), with custom
+    /// 0-cutoff distance rolloff and Sailwind world SFX AudioMixer routing.
     /// </summary>
     public static class FlareAudio
     {
-        private const int SampleRate = 22050;
+        public const string ResFlareLaunchA = "SailwindSignalFlares.Assets.Audio.flare_launch_a.wav";
+        public const string ResFlareLaunchB = "SailwindSignalFlares.Assets.Audio.flare_launch_b.wav";
+        public const string ResIgnitionPopA = "SailwindSignalFlares.Assets.Audio.ignition_pop_a.wav";
+        public const string ResIgnitionPopB = "SailwindSignalFlares.Assets.Audio.ignition_pop_b.wav";
+        public const string ResBurnSizzle = "SailwindSignalFlares.Assets.Audio.burn_sizzle.wav";
+
+        public static readonly string[] AllEmbeddedAudioResources =
+        {
+            ResFlareLaunchA,
+            ResFlareLaunchB,
+            ResIgnitionPopA,
+            ResIgnitionPopB,
+            ResBurnSizzle,
+        };
+
+        private static readonly string[] LaunchResources = { ResFlareLaunchA, ResFlareLaunchB };
+        private static readonly string[] IgnitionPopResources = { ResIgnitionPopA, ResIgnitionPopB };
 
         private static readonly FieldInfo FootstepsAudioField =
             typeof(FootstepsAudio).GetField("audio", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
         private static bool _built;
-        private static AudioClip _launchClip;
-        private static AudioClip _ignitionPopClip;
+        private static AudioClip[] _launchClips;
+        private static AudioClip[] _ignitionPopClips;
         private static AudioClip _burnLoopClip;
         private static AnimationCurve _customRolloffCurve;
 
         private static AudioMixerGroup _cachedMixerGroup;
         private static float _mixerProbeRetryAt;
 
-        public static AudioClip LaunchClip
-        {
-            get
-            {
-                EnsureBuilt();
-                return _launchClip;
-            }
-        }
-
-        public static AudioClip IgnitionPopClip
-        {
-            get
-            {
-                EnsureBuilt();
-                return _ignitionPopClip;
-            }
-        }
+        public static AudioClip LaunchClip => GetLaunchClip(0u);
+        public static AudioClip IgnitionPopClip => GetIgnitionPopClip(0u);
 
         public static AudioClip BurnSizzleLoopClip
         {
@@ -54,27 +58,66 @@ namespace SailwindSignalFlares.Visuals
             }
         }
 
+        public static AudioClip GetLaunchClip(uint seed)
+        {
+            EnsureBuilt();
+            return PickClip(_launchClips, seed, 0u);
+        }
+
+        public static AudioClip GetIgnitionPopClip(uint seed)
+        {
+            EnsureBuilt();
+            return PickClip(_ignitionPopClips, seed, 1u);
+        }
+
+        /// <summary>
+        /// Deterministic A/B variant picker so consecutive flares alternate recordings across stages.
+        /// </summary>
+        public static int PickVariantIndex(uint seed, uint stageOffset, int count)
+        {
+            if (count <= 1)
+                return 0;
+            uint mixed = (seed ^ (seed >> 3) ^ (seed >> 7)) + stageOffset;
+            return (int)(mixed % (uint)count);
+        }
+
+        /// <summary>
+        /// Subtle deterministic pitch jitter so simultaneous or consecutive flares sound natural.
+        /// </summary>
+        public static float ComputeNaturalPitch(uint seed, uint stageOffset, float spread = 0.05f)
+        {
+            uint hash = (seed * 2654435761u) ^ (stageOffset * 2246822519u);
+            float u = (hash & 0xFFFFu) / 65535f; // 0..1
+            return Mathf.Clamp(1f + (u * 2f - 1f) * spread, 0.75f, 1.30f);
+        }
+
         public static void EnsureBuilt(ManualLogSource logger = null)
         {
-            if (_built && _launchClip != null && _ignitionPopClip != null && _burnLoopClip != null)
+            if (_built && HasAnyClip(_launchClips) && HasAnyClip(_ignitionPopClips) && _burnLoopClip != null)
                 return;
 
             try
             {
-                if (_launchClip == null)
-                    _launchClip = BuildLaunchClip();
-                if (_ignitionPopClip == null)
-                    _ignitionPopClip = BuildIgnitionPopClip();
+                if (!HasAnyClip(_launchClips))
+                    _launchClips = LoadEmbeddedVariantArray(LaunchResources, "SignalFlareLaunchReal", logger);
+                if (!HasAnyClip(_ignitionPopClips))
+                    _ignitionPopClips = LoadEmbeddedVariantArray(IgnitionPopResources, "SignalFlarePopReal", logger);
                 if (_burnLoopClip == null)
-                    _burnLoopClip = BuildBurnSizzleLoopClip();
+                    _burnLoopClip = TryLoadEmbeddedClip(ResBurnSizzle, "SignalFlareBurnLoopReal", logger);
 
-                _built = _launchClip != null && _ignitionPopClip != null && _burnLoopClip != null;
+                _built = HasAnyClip(_launchClips) && HasAnyClip(_ignitionPopClips) && _burnLoopClip != null;
+                if (_built && logger != null)
+                {
+                    logger.LogInfo("[SignalFlares] Embedded CC0 audio ready (launch=" + ClipCount(_launchClips) +
+                        ", pop=" + ClipCount(_ignitionPopClips) +
+                        ", burn=" + (_burnLoopClip != null ? 1 : 0) + ")");
+                }
             }
             catch (Exception ex)
             {
                 Dispose();
                 if (logger != null)
-                    logger.LogWarning("[SignalFlares] Failed to build procedural audio clips: " + ex.Message);
+                    logger.LogWarning("[SignalFlares] Failed to load embedded audio clips: " + ex.Message);
             }
         }
 
@@ -95,7 +138,13 @@ namespace SailwindSignalFlares.Visuals
                 src.outputAudioMixerGroup = mixer;
         }
 
-        public static void PlayOneShot3D(AudioClip clip, Vector3 worldPos, float volume, float minDistance, float maxDistance)
+        public static void PlayOneShot3D(
+            AudioClip clip,
+            Vector3 worldPos,
+            float volume,
+            float minDistance,
+            float maxDistance,
+            float pitch = 1.0f)
         {
             if (clip == null || volume <= 0.001f || Time.timeScale <= 0.0001f)
                 return;
@@ -110,13 +159,18 @@ namespace SailwindSignalFlares.Visuals
                 go.transform.SetParent(Refs.shiftingWorld, false);
             go.transform.position = worldPos;
 
+            float clampedPitch = Mathf.Clamp(pitch, 0.75f, 1.30f);
+
             AudioSource src = go.AddComponent<AudioSource>();
             src.playOnAwake = false;
+            src.loop = false;
+            src.clip = clip;
+            src.pitch = clampedPitch;
             Configure3DAudioSource(src, minDistance, clampedMax);
             src.volume = Mathf.Clamp01(volume);
-            src.PlayOneShot(clip);
+            src.Play();
 
-            UnityEngine.Object.Destroy(go, clip.length + 0.30f);
+            UnityEngine.Object.Destroy(go, (clip.length / clampedPitch) + 0.30f);
         }
 
         public static AudioMixerGroup ResolveWorldSfxMixerGroup()
@@ -147,10 +201,102 @@ namespace SailwindSignalFlares.Visuals
 
         public static void Dispose()
         {
-            DestroyClip(ref _launchClip);
-            DestroyClip(ref _ignitionPopClip);
+            DestroyClipArray(ref _launchClips);
+            DestroyClipArray(ref _ignitionPopClips);
             DestroyClip(ref _burnLoopClip);
             _built = false;
+        }
+
+        private static bool HasAnyClip(AudioClip[] clips)
+        {
+            if (clips == null || clips.Length == 0)
+                return false;
+            for (int i = 0; i < clips.Length; i++)
+            {
+                if (clips[i] != null)
+                    return true;
+            }
+            return false;
+        }
+
+        private static int ClipCount(AudioClip[] clips)
+        {
+            if (clips == null) return 0;
+            int n = 0;
+            for (int i = 0; i < clips.Length; i++)
+            {
+                if (clips[i] != null) n++;
+            }
+            return n;
+        }
+
+        private static AudioClip PickClip(AudioClip[] clips, uint seed, uint stageOffset)
+        {
+            if (clips == null || clips.Length == 0)
+                return null;
+            int idx = PickVariantIndex(seed, stageOffset, clips.Length);
+            if (clips[idx] != null)
+                return clips[idx];
+            for (int i = 0; i < clips.Length; i++)
+            {
+                if (clips[i] != null)
+                    return clips[i];
+            }
+            return null;
+        }
+
+        private static AudioClip[] LoadEmbeddedVariantArray(string[] resourceNames, string clipNamePrefix, ManualLogSource logger)
+        {
+            var loaded = new List<AudioClip>(resourceNames.Length);
+            for (int i = 0; i < resourceNames.Length; i++)
+            {
+                AudioClip clip = TryLoadEmbeddedClip(resourceNames[i], clipNamePrefix + "_" + i, logger);
+                if (clip != null)
+                    loaded.Add(clip);
+            }
+            return loaded.ToArray();
+        }
+
+        private static AudioClip TryLoadEmbeddedClip(string resourceName, string clipName, ManualLogSource logger)
+        {
+            try
+            {
+                Assembly asm = typeof(FlareAudio).Assembly;
+                using (Stream stream = asm.GetManifestResourceStream(resourceName))
+                {
+                    if (stream == null)
+                    {
+                        if (logger != null)
+                            logger.LogWarning("[SignalFlares] Missing embedded audio resource: " + resourceName);
+                        return null;
+                    }
+
+                    if (!WavDecoder.TryDecode(stream, out float[] samples, out int channels, out int sampleRate, out string err))
+                    {
+                        if (logger != null)
+                            logger.LogWarning("[SignalFlares] Failed to decode " + resourceName + ": " + err);
+                        return null;
+                    }
+
+                    int lengthSamples = samples.Length / channels;
+                    AudioClip clip = AudioClip.Create(clipName, lengthSamples, channels, sampleRate, false);
+                    clip.hideFlags = HideFlags.HideAndDontSave;
+                    if (!clip.SetData(samples, 0))
+                    {
+                        UnityEngine.Object.Destroy(clip);
+                        if (logger != null)
+                            logger.LogWarning("[SignalFlares] AudioClip.SetData failed for " + resourceName);
+                        return null;
+                    }
+                    return clip;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (logger != null)
+                    logger.LogWarning("[SignalFlares] Exception loading " + resourceName + ": " + ex.Message);
+                return null;
+            }
         }
 
         private static void EnsureRolloffCurve()
@@ -177,109 +323,16 @@ namespace SailwindSignalFlares.Visuals
             }
         }
 
-        private static AudioClip BuildLaunchClip()
+        private static void DestroyClipArray(ref AudioClip[] clips)
         {
-            const float duration = 0.65f;
-            int count = Mathf.RoundToInt(duration * SampleRate);
-            float[] samples = new float[count];
-            var rng = new System.Random(1801);
-            double phase = 0.0;
-            float lp = 0f;
-            float bp = 0f;
-
-            for (int i = 0; i < count; i++)
+            if (clips == null)
+                return;
+            for (int i = 0; i < clips.Length; i++)
             {
-                float t = i / (float)SampleRate;
-                float thumpFreq = Mathf.Lerp(165f, 62f, Mathf.Clamp01(t / 0.16f));
-                phase += (thumpFreq * Math.PI * 2.0) / SampleRate;
-
-                float thumpEnv = Mathf.Exp(-t / 0.065f);
-                float thump = Mathf.Sin((float)phase) * thumpEnv * 0.72f;
-
-                float white = (float)(rng.NextDouble() * 2.0 - 1.0);
-                lp += 0.18f * (white - lp);
-                bp += 0.08f * (lp - bp);
-                float whooshEnv = Mathf.Sin(Mathf.Clamp01(t / duration) * Mathf.PI) * Mathf.Exp(-t * 1.6f);
-                float whoosh = (lp - bp * 0.5f) * whooshEnv * 0.95f;
-
-                float atk = Mathf.Min(1f, t / 0.004f);
-                float tail = Mathf.Min(1f, (duration - t) / 0.04f);
-                samples[i] = Mathf.Clamp((thump + whoosh) * atk * tail * 0.90f, -0.95f, 0.95f);
+                if (clips[i] != null)
+                    UnityEngine.Object.Destroy(clips[i]);
             }
-
-            AudioClip clip = AudioClip.Create("SignalFlareLaunch", count, 1, SampleRate, false);
-            clip.hideFlags = HideFlags.HideAndDontSave;
-            clip.SetData(samples, 0);
-            return clip;
-        }
-
-        private static AudioClip BuildIgnitionPopClip()
-        {
-            const float duration = 0.35f;
-            int count = Mathf.RoundToInt(duration * SampleRate);
-            float[] samples = new float[count];
-            var rng = new System.Random(2903);
-            double phase = 0.0;
-            float lp = 0f;
-
-            for (int i = 0; i < count; i++)
-            {
-                float t = i / (float)SampleRate;
-                float freq = Mathf.Lerp(260f, 88f, Mathf.Clamp01(t / 0.12f));
-                phase += (freq * Math.PI * 2.0) / SampleRate;
-
-                float pop = Mathf.Sin((float)phase) * Mathf.Exp(-t / 0.030f) * 0.65f;
-                float n = (float)(rng.NextDouble() * 2.0 - 1.0);
-                lp += 0.24f * (n - lp);
-                float crack = lp * Mathf.Exp(-t / 0.055f) * 0.78f;
-
-                float atk = Mathf.Min(1f, t / 0.002f);
-                float tail = Mathf.Min(1f, (duration - t) / 0.03f);
-                samples[i] = Mathf.Clamp((pop + crack) * atk * tail * 0.90f, -0.95f, 0.95f);
-            }
-
-            AudioClip clip = AudioClip.Create("SignalFlarePop", count, 1, SampleRate, false);
-            clip.hideFlags = HideFlags.HideAndDontSave;
-            clip.SetData(samples, 0);
-            return clip;
-        }
-
-        private static AudioClip BuildBurnSizzleLoopClip()
-        {
-            const float duration = 1.60f;
-            int count = Mathf.RoundToInt(duration * SampleRate);
-            float[] raw = new float[count + 512];
-            var rng = new System.Random(4409);
-            float lp = 0f;
-            float lp2 = 0f;
-
-            for (int i = 0; i < raw.Length; i++)
-            {
-                float n = (float)(rng.NextDouble() * 2.0 - 1.0);
-                lp += 0.35f * (n - lp);
-                lp2 += 0.09f * (n - lp2);
-                float hiss = (lp - lp2 * 0.6f) * 0.42f;
-                float crackle = rng.NextDouble() < 0.012 ? (float)(rng.NextDouble() * 2.0 - 1.0) * 0.55f : 0f;
-                raw[i] = hiss + crackle;
-            }
-
-            // Crossfade tail into head over 256 samples for click-free looping
-            const int fadeLen = 256;
-            float[] samples = new float[count];
-            for (int i = 0; i < count; i++)
-                samples[i] = Mathf.Clamp(raw[i], -0.8f, 0.8f);
-
-            for (int i = 0; i < fadeLen; i++)
-            {
-                float blend = 0.5f - 0.5f * Mathf.Cos((i / (float)fadeLen) * Mathf.PI);
-                float tailSample = raw[count + i];
-                samples[i] = Mathf.Clamp(Mathf.Lerp(tailSample, samples[i], blend), -0.8f, 0.8f);
-            }
-
-            AudioClip clip = AudioClip.Create("SignalFlareBurnLoop", count, 1, SampleRate, false);
-            clip.hideFlags = HideFlags.HideAndDontSave;
-            clip.SetData(samples, 0);
-            return clip;
+            clips = null;
         }
     }
 }

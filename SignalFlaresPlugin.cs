@@ -19,7 +19,7 @@ namespace SailwindSignalFlares
     {
         public const string ModGuid = "com.pander33.sailwind.signalflares";
         public const string ModName = "Signal Flares";
-        public const string ModVersion = "1.1.1";
+        public const string ModVersion = "1.1.2";
 
         private ConfigEntry<KeyCode> _cfgFireKey;
         private ConfigEntry<FlareColor> _cfgDefaultColor;
@@ -58,7 +58,7 @@ namespace SailwindSignalFlares
             _cfgDefaultColor = Config.Bind("General", "DefaultColor", FlareColor.DistressRed, "Legacy colour preference. Since 1.1.0 the item determines the signal colour.");
             _cfgCooldownSeconds = Config.Bind("General", "CooldownSeconds", 1.5f, new ConfigDescription("Minimum delay in seconds between firing flares.", new AcceptableValueRange<float>(0.5f, 30f)));
             _cfgLightIntensityMultiplier = Config.Bind("Visuals", "LightIntensityMultiplier", 1.0f, new ConfigDescription("Scale factor for the point light cast onto decks and waves.", new AcceptableValueRange<float>(0.1f, 3.0f)));
-            _cfgFlareVolume = Config.Bind("Audio", "FlareVolume", 0.85f, new ConfigDescription("Volume for procedural flare launch, pop, and burn audio.", new AcceptableValueRange<float>(0f, 1.0f)));
+            _cfgFlareVolume = Config.Bind("Audio", "FlareVolume", 0.85f, new ConfigDescription("Volume for flare launch, ignition pop, and burn audio.", new AcceptableValueRange<float>(0f, 1.0f)));
 
             _sessionState = new FlareSessionState(_cfgDefaultColor.Value);
             _cfgDefaultColor.SettingChanged += OnDefaultColorConfigChanged;

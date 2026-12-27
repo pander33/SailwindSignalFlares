@@ -109,7 +109,14 @@ namespace SailwindSignalFlares.Visuals
             if (playLaunchSound && initialAgeSeconds < 0.35f)
             {
                 Vector3 muzzleLocal = FlareCoords.ToLocal(FlareCoords.ToUnity(launch.OriginReal));
-                FlareAudio.PlayOneShot3D(FlareAudio.LaunchClip, muzzleLocal, audioVolume * 0.90f, minDistance: 6f, maxDistance: 220f);
+                float launchPitch = FlareAudio.ComputeNaturalPitch(launch.FlareUid, 0u, 0.05f);
+                FlareAudio.PlayOneShot3D(
+                    FlareAudio.GetLaunchClip(launch.FlareUid),
+                    muzzleLocal,
+                    audioVolume * 0.90f,
+                    minDistance: 6f,
+                    maxDistance: 220f,
+                    pitch: launchPitch);
             }
             return true;
         }
@@ -167,7 +174,14 @@ namespace SailwindSignalFlares.Visuals
                 {
                     if (flare.ParachutePivot != null)
                         flare.ParachutePivot.gameObject.SetActive(true);
-                    FlareAudio.PlayOneShot3D(FlareAudio.IgnitionPopClip, localPos, audioVolume * 0.85f, minDistance: 10f, maxDistance: 350f);
+                    float popPitch = FlareAudio.ComputeNaturalPitch(flare.Launch.FlareUid, 1u, 0.06f);
+                    FlareAudio.PlayOneShot3D(
+                        FlareAudio.GetIgnitionPopClip(flare.Launch.FlareUid),
+                        localPos,
+                        audioVolume * 0.85f,
+                        minDistance: 10f,
+                        maxDistance: 350f,
+                        pitch: popPitch);
                 }
 
                 UpdateFlareSimulation(flare, sample, localPos, cam, simSpace, audioVolume, lightIntensityMultiplier, worldPaused);
@@ -340,6 +354,7 @@ namespace SailwindSignalFlares.Visuals
                 AudioSource burnAudio = root.AddComponent<AudioSource>();
                 burnAudio.loop = true;
                 burnAudio.playOnAwake = false;
+                burnAudio.pitch = FlareAudio.ComputeNaturalPitch(launch.FlareUid, 2u, 0.04f);
                 FlareAudio.Configure3DAudioSource(burnAudio, minDistance: 8f, maxDistance: 260f);
                 burnAudio.volume = 0f;
 

@@ -1,0 +1,33 @@
+Signal Flares Audio Assets — All CC0 1.0 Universal (Public Domain)
+==================================================================
+
+All embedded WAV files in Assets/Audio/ are derived from verified CC0 1.0 Universal
+(Public Domain) real recordings normalized to mono 44100 Hz 16-bit PCM WAV:
+
+- flare_launch_a.wav
+  Source: OpenGameArt "25 CC0 bang / firework SFX" by rubberduck
+          (layered shot_01.ogg + fw_02.ogg propellant whoosh),
+          https://opengameart.org/content/25-cc0-bang-firework-sfx
+  License: CC0 1.0 Universal
+
+- flare_launch_b.wav
+  Source: OpenGameArt "25 CC0 bang / firework SFX" by rubberduck
+          (layered shot_02.ogg + fw_02.ogg propellant whoosh),
+          https://opengameart.org/content/25-cc0-bang-firework-sfx
+  License: CC0 1.0 Universal
+
+- ignition_pop_a.wav
+  Source: OpenGameArt "25 CC0 bang / firework SFX" by rubberduck (fw_05.ogg),
+          https://opengameart.org/content/25-cc0-bang-firework-sfx
+  License: CC0 1.0 Universal
+
+- ignition_pop_b.wav
+  Source: OpenGameArt "25 CC0 bang / firework SFX" by rubberduck (fw_01.ogg),
+          https://opengameart.org/content/25-cc0-bang-firework-sfx
+  License: CC0 1.0 Universal
+
+- burn_sizzle.wav
+  Source: Freesound #348767 ("road flare ignite burns.wav" by frankelmedico,
+          steady burn segment 2.00-5.10s crossfaded into seamless 2.60s loop),
+          https://freesound.org/s/348767/
+  License: CC0 1.0 Universal

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2
+- Replaced procedural flare audio synthesis with embedded CC0 1.0 real recordings (mono 44.1 kHz 16-bit PCM WAV): two launch variations (tube pop + propellant whoosh), two open-air sky ignition pop variations, and a seamless burning road-flare sizzle loop.
+- Added deterministic A/B clip variation and subtle natural pitch jitter per flare so consecutive or simultaneous flares sound organic.
+- Added an offline `WavDecoder` and embedded audio verification in `FlareSmoke`.
+- No changes to boxed stock, item IDs, prices, controls, or network protocol.
+
 ## 1.1.1
 - Join or reconnect while a flare is in the air and you see it at its current stage, without a second launch sound. Expired flares and flares from a previous server run do not reappear.
 - If the server clock is unavailable, the late-join replay is skipped rather than guessed. Cleaning up an expired flare no longer risks clearing a newer launch.

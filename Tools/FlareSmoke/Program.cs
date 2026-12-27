@@ -6,6 +6,7 @@ using System.Text;
 using SailwindCoop.ModBridge;
 using SailwindSignalFlares;
 using SailwindSignalFlares.Core;
+using SailwindSignalFlares.Visuals;
 
 namespace FlareSmoke
 {
@@ -172,6 +173,7 @@ namespace FlareSmoke
             RunTest("Persisted baseline applies live launch normalization", TestBaselineNormalization);
             RunTest("FlarePendingQueue run clock, restart, duplicate, skew and teleport grace", TestPendingQueue);
             RunTest("FlareSessionState anti-clobber, self-echo guard & TTL cleanup", TestSessionState);
+            RunTest("WavDecoder & all 5 embedded CC0 real flare audio resources + variant picker", TestEmbeddedRealAudioAndWavDecoder);
             RunTest("CoopModBridge Solo/Offline fallback (isolated child AppDomain)", TestSoloBridgeChildDomain);
             if (!soloOnly)
             {
@@ -947,6 +949,51 @@ namespace FlareSmoke
                 var value = typeof(CoopModBridge).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)
                     .GetValue(bridge);
                 Assert(value != null, "Missing " + field + " - set SAILWINDCOOP_DLL to a boxed-items build");
+            }
+        }
+
+        private static void TestEmbeddedRealAudioAndWavDecoder()
+        {
+            Assert(!WavDecoder.TryDecode((byte[])null, out _, out _, out _, out _), "Null WAV must fail");
+            Assert(!WavDecoder.TryDecode(new byte[16], out _, out _, out _, out _), "Short WAV must fail");
+            byte[] badHeader = new byte[64];
+            Encoding.ASCII.GetBytes("NOPE").CopyTo(badHeader, 0);
+            Assert(!WavDecoder.TryDecode(badHeader, out _, out _, out _, out _), "Invalid FourCC must fail");
+
+            Assembly modAsm = typeof(WavDecoder).Assembly;
+            string[] expected = FlareAudio.AllEmbeddedAudioResources;
+            Assert(expected.Length == 5, "Expected 5 embedded CC0 real flare audio clips");
+
+            for (int i = 0; i < expected.Length; i++)
+            {
+                string resName = expected[i];
+                using (Stream stream = modAsm.GetManifestResourceStream(resName))
+                {
+                    Assert(stream != null, "Missing embedded audio resource: " + resName);
+                    Assert(WavDecoder.TryDecode(stream, out float[] samples, out int channels, out int sampleRate, out string err),
+                        "Failed to decode " + resName + ": " + err);
+                    Assert(channels == 1, "Expected mono WAV for " + resName + ", got " + channels);
+                    Assert(sampleRate == 44100, "Expected 44100 Hz WAV for " + resName + ", got " + sampleRate);
+                    float durationSec = samples.Length / (float)(sampleRate * channels);
+                    Assert(durationSec >= 0.50f && durationSec <= 4.0f,
+                        "Unexpected duration " + durationSec + "s for " + resName);
+
+                    double sumSq = 0.0;
+                    for (int s = 0; s < samples.Length; s++)
+                        sumSq += samples[s] * (double)samples[s];
+                    double rms = Math.Sqrt(sumSq / samples.Length);
+                    Assert(rms > 0.01, "Clip appears silent (RMS=" + rms + "): " + resName);
+                }
+            }
+
+            for (uint uid = 1u; uid <= 16u; uid++)
+            {
+                int a = FlareAudio.PickVariantIndex(uid, 0u, 2);
+                int b = FlareAudio.PickVariantIndex(uid + 1u, 0u, 2);
+                Assert(a != b || ((uid ^ (uid + 1u)) & 8u) != 0u,
+                    "Expected consecutive flare UIDs to alternate variants");
+                Assert(FlareAudio.PickVariantIndex(uid, 0u, 2) != FlareAudio.PickVariantIndex(uid, 1u, 2),
+                    "Expected adjacent stages to mix A/B variants");
             }
         }
 
